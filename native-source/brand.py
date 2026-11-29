@@ -22,7 +22,7 @@ for prefix in ("android/installer/app/src/main", "android/loader/app/src/main", 
 
 theme_test = Path("bundle/test/themes.test.ts")
 theme_test.write_text(theme_test.read_text().replace("the Endcord theme has the panda wallpaper",
-    "the Vyrcord theme has the dragon wallpaper").replace('toEqual(["Endcord"])', 'toEqual(["Vyrcord"])'))
+    "the Vyrcord theme has the dragon wallpaper").replace('"Endcord"', '"Vyrcord"'))
 
 theme_dir = Path("bundle/src/lib/addons/themes/builtin")
 (theme_dir / "vyrcord-wallpaper.png").write_bytes(Path("bundle/src/plugins/vyrcord/owner.png").read_bytes())
