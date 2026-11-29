@@ -39,10 +39,10 @@ test_source = custom_url_test.read_text()
 start = test_source.index("    @Test\n    fun `a custom link waits,")
 end = test_source.index("    @Test", start + 10)
 test_source = test_source[:start] + """    @Test
-    fun `release initialization ignores a configured custom link and rejects an unsigned bundle`() {
+    fun `an unsigned published bundle cannot run while the custom link waits`() {
         setCustomUrl()
         RevengeUpdater.init(dataDir.path, debuggable = false)
-        assertFalse(RevengeUpdater.customUrlWaiting())
+        assertTrue(RevengeUpdater.customUrlWaiting())
 
         bundle.writeText("unsigned")
         etag.writeText(BuildConfig.BUNDLE_URL)
