@@ -15,6 +15,7 @@ for prefix in ("android/installer/app/src/main", "android/loader/app/src/main", 
             parts = re.split(r'(https?://[^\s"\x27<>]+)', line)
             for index in range(0, len(parts), 2):
                 parts[index] = re.sub(r"\bEndcord\b", "Vyrcord", parts[index])
+                parts[index] = parts[index].replace("HideEndcord", "HideVyrcord").replace("hideendcord", "hidevyrcord")
             output.append("".join(parts))
         branded = "".join(output)
         if branded != original:

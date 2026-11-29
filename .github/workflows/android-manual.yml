@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: vyrcord-android-${{ inputs.publish && 'production' || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ !inputs.publish }}
 
 jobs:
   apk:
