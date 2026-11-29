@@ -60,9 +60,17 @@ jobs:
       - name: Build and embed native loader
         working-directory: android/loader
         run: |
-          bash gradlew --no-daemon :app:assembleDebug
+          sed -i '/^        release {/,+3s/isMinifyEnabled = false/isMinifyEnabled = true/' app/build.gradle.kts
+          sed -i '/^        release {/a\            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "vyrcord-loader.pro")' app/build.gradle.kts
+          sed -i 's/signingConfig = signingConfigs.findByName("release")/signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")/' app/build.gradle.kts
+          cat > app/vyrcord-loader.pro <<'RULES'
+          # Xposed loads the entry point from the manifest assets. Preserve the native bridge API names.
+          -keep class io.github.revenge.** { *; }
+          -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+          RULES
+          bash gradlew --no-daemon :app:assembleRelease
           mkdir -p ../installer/app/src/main/assets
-          cp app/build/outputs/apk/debug/*.apk ../installer/app/src/main/assets/vyrcord-loader.apk
+          cp app/build/outputs/apk/release/*.apk ../installer/app/src/main/assets/vyrcord-loader.apk
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
