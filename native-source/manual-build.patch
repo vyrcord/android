@@ -52,6 +52,33 @@ index fe19a63..3ba6212 100644
 -
 -The debug installer defaults to the production channel. For a local integration test, serve a manifest and artifacts signed with a test key and point both builds to that server using the Gradle properties documented in their build scripts.
 +Production builds use the repository's Android keystore. If the keystore settings are incomplete, the workflow builds an APK with a temporary debug key and marks the artifact for testing. Such builds use a temporary signing key and cannot upgrade a production installation.
+diff --git a/android/installer/app/build.gradle.kts b/android/installer/app/build.gradle.kts
+index aebddc8..4e985f1 100644
+--- a/android/installer/app/build.gradle.kts
++++ b/android/installer/app/build.gradle.kts
+@@ -34,11 +34,11 @@ android {
+         buildConfigField("String", "ORG_LINK", "\"https://github.com/vyrcord/android\"")
+         buildConfigField("String", "INVITE_LINK", "\"https://discord.gg/4h2asqk29Y\"")
+         buildConfigField("String", "MODDED_APP_PACKAGE_NAME", "\"org.vyrcord.discord\"")
+-        // Where the Build workflow publishes the loader. Pass -Pendcord.loaderUrl=http://10.0.2.2:4040/endcord-xposed.apk
++        // Where the Build workflow publishes the loader. Pass -Pendcord.loaderUrl=http://10.0.2.2:4040/vyrcord-loader.apk
+         // to install a loader you serve yourself while developing; the signed release has to be served next to it
+         // (bundle/scripts/sign-release.mjs), as the emulator test does.
+         val loaderUrl = providers.gradleProperty("endcord.loaderUrl")
+-            .orElse("https://raw.githubusercontent.com/vyrcord/android/android-builds/endcord-xposed.apk")
++            .orElse("https://raw.githubusercontent.com/vyrcord/android/android-builds/vyrcord-loader.apk")
+             .get()
+         buildConfigField("String", "LOADER_URL", "\"$loaderUrl\"")
+         // Endcord Classic (on Aliucord's older Discord) is installed by its own installer, which is published next to
+@@ -57,7 +57,7 @@ android {
+         buildConfigField("boolean", "DEV_BUILD", (loaderUrl.startsWith("http://") || mirrorUrl.startsWith("http://")).toString())
+         // The key the signed release next to the loader is checked with (bundle/scripts/sign-release.mjs), as the
+         // loaders check the bundle; -Pendcord.releaseKey=<base64 SPKI> for a test build signed with another
+-        val releaseKey = providers.gradleProperty("endcord.releaseKey")
++        val releaseKey = providers.gradleProperty("vyrcord.releaseKey")
+             .orElse(providers.fileContents(rootProject.layout.projectDirectory.file("../../bundle/release-key.pub")).asText)
+             .get().trim()
+         buildConfigField("String", "RELEASE_KEY", "\"$releaseKey\"")
 diff --git a/android/installer/app/src/main/java/app/revenge/manager/ManagerApplication.kt b/android/installer/app/src/main/java/app/revenge/manager/ManagerApplication.kt
 index d824592..2a27f0c 100644
 --- a/android/installer/app/src/main/java/app/revenge/manager/ManagerApplication.kt
@@ -249,6 +276,46 @@ index 0000000..6e54d00
 +        check(workingCopy.length() > 0) { "The embedded Vyrcord module is empty" }
 +    }
 +}
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/util/ApkSignature.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/util/ApkSignature.kt
+index bd822c5..c386ee4 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/installer/util/ApkSignature.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/installer/util/ApkSignature.kt
+@@ -49,6 +49,11 @@ object ApkSignature {
+             throw SecurityException("${apk.name} is ${archive.packageName}, not an update of ${context.packageName}")
+         }
+ 
++        val installed = context.packageManager.getPackageInfo(context.packageName, 0)
++        if (archive.longVersionCode <= installed.longVersionCode) {
++            throw SecurityException("${apk.name} does not increase the installed version")
++        }
++
+         val own = ownCertificates(context)
+         val certificates = verifiedCertificates(apk)
+         if (certificates.none { it in own }) {
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/util/SignedRelease.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/util/SignedRelease.kt
+index 7f55413..d83051d 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/installer/util/SignedRelease.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/installer/util/SignedRelease.kt
+@@ -30,7 +30,7 @@ private data class ReleaseManifest(
+ private data class ReleaseFile(val size: Long, val sha256: String, val url: String? = null)
+ 
+ /**
+- * A published build's endcord-release.json, once its signature is checked against the key the installer is built with
++ * A published build's vyrcord-release.json, once its signature is checked against the key the installer is built with
+  * (bundle/scripts/sign-release.mjs writes it; the loaders check their bundle with it the same way). It lists the loader
+  * and the installers by size and SHA-256, so the server only stores them: whoever can change the files there can't make
+  * the installer take them, or an older signed build again.
+@@ -57,8 +57,8 @@ class SignedRelease private constructor(
+ 
+     companion object {
+         private const val FORMAT = 1
+-        private const val MANIFEST = "endcord-release.json"
+-        private const val SIGNATURE = "endcord-release.sig"
++        private const val MANIFEST = "vyrcord-release.json"
++        private const val SIGNATURE = "vyrcord-release.sig"
+         private val json = Json { ignoreUnknownKeys = true }
+ 
+         /** Null unless the signature is valid and the manifest is one this installer can read */
 diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
 index a133515..a314ba4 100644
 --- a/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
@@ -518,18 +585,19 @@ index b407535..6943919 100644
                      label = stringResource(R.string.settings_mirror),
                      pref = prefs.mirror,
 diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt
-index c506e26..aa84238 100644
+index c506e26..849cb97 100644
 --- a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt
 +++ b/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt
-@@ -97,7 +97,6 @@ class HomeViewModel(
+@@ -97,7 +97,7 @@ class HomeViewModel(
  
      init {
          getDiscordVersions()
 -        checkForUpdate()
++        if (!BuildConfig.DEBUG) checkForUpdate()
      }
  
      fun getDiscordVersions() {
-@@ -111,7 +110,6 @@ class HomeViewModel(
+@@ -111,7 +111,6 @@ class HomeViewModel(
              versionsFailed = discordVersions == null
              if (prefs.autoClearCache) autoClearCache()
          }
@@ -537,6 +605,42 @@ index c506e26..aa84238 100644
      }
  
      private fun checkEndcordUpdate() {
+@@ -167,17 +166,29 @@ class HomeViewModel(
+ 
+     private fun checkForUpdate() {
+         screenModelScope.launch {
+-            // The repository also releases the classic client, so only tags of the Release Installer workflow count
+-            release = repo.getReleases(BuildConfig.REPO).dataOrNull?.firstOrNull { it.tagName.startsWith(RELEASE_TAG_PREFIX) }
+-            release?.let {
+-                updateDownloadUrl = it.assets.firstOrNull { asset -> asset.name == "Vyrcord-Installer.apk" }?.browserDownloadUrl
+-                // Not before its APK is there: a release is published a moment before its files finish uploading
+-                showUpdateDialog = updateDownloadUrl != null && isNewerVersion(it.tagName.removePrefix(RELEASE_TAG_PREFIX), BuildConfig.VERSION_NAME)
++            try {
++                val candidate = repo.getReleases(BuildConfig.REPO).dataOrNull?.firstOrNull {
++                    it.tagName.startsWith(RELEASE_TAG_PREFIX) &&
++                        isNewerVersion(it.tagName.removePrefix(RELEASE_TAG_PREFIX), BuildConfig.VERSION_NAME) &&
++                        it.assets.any { asset -> asset.name == "Vyrcord-Installer.apk" }
++                } ?: return@launch
++                val version = candidate.tagName.removePrefix(RELEASE_TAG_PREFIX)
++                if (!Regex("""[0-9]+\.[0-9]+\.[0-9]+""").matches(version)) return@launch
++                val url = "https://github.com/vyrcord/android/releases/download/${candidate.tagName}/Vyrcord-Installer.apk"
++                val trusted = SignedRelease.fetch(http, url, prefs.releaseSequence.toLongOrNull() ?: 0)
++                if (trusted.sha256Of("Vyrcord-Installer.apk") == null) return@launch
++                release = candidate
++                updateDownloadUrl = url
++                showUpdateDialog = true
++            } catch (error: Exception) {
++                if (error is CancellationException) throw error
++                Log.w("HomeViewModel", "Could not verify a Vyrcord installer update", error)
+             }
+         }
+     }
+ 
+     fun downloadAndInstallUpdate(onProgressUpdate: (Float?) -> Unit) {
++        if (isUpdating) return
+         val url = updateDownloadUrl ?: return
+         screenModelScope.launch {
+             isUpdating = true
 diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/settings/AdvancedSettingsViewModel.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/settings/AdvancedSettingsViewModel.kt
 index cbad52f..a6eeb8b 100644
 --- a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/settings/AdvancedSettingsViewModel.kt
@@ -582,7 +686,7 @@ index cbad52f..a6eeb8b 100644
          when (method) {
              InstallMethod.SHIZUKU -> screenModelScope.launch {
 diff --git a/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt b/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt
-index c0b98fc..0f42979 100644
+index c0b98fc..ffc94a4 100644
 --- a/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt
 +++ b/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt
 @@ -3,7 +3,6 @@ package app.revenge.manager.updatechecker
@@ -598,7 +702,7 @@ index c0b98fc..0f42979 100644
  suspend fun publishedLoader(http: HttpClient, prefs: PreferenceManager): String? {
      val accepted = prefs.releaseSequence.toLongOrNull() ?: 0
 -    return SignedRelease.fetch(http, BuildConfig.LOADER_URL, accepted).sha256Of(DownloadModStep.LOADER_FILE)
-+    return SignedRelease.fetch(http, BuildConfig.LOADER_URL, accepted).sha256Of("endcord-xposed.apk")
++    return SignedRelease.fetch(http, BuildConfig.LOADER_URL, accepted).sha256Of("vyrcord-loader.apk")
  }
  
  /**
@@ -658,6 +762,37 @@ index fd8b702..8867a43 100644
  org.gradle.caching = true
 -version = 0.2.0
 +version = 0.2.4
+diff --git a/android/loader/app/build.gradle.kts b/android/loader/app/build.gradle.kts
+index 7d201cd..24ab73d 100644
+--- a/android/loader/app/build.gradle.kts
++++ b/android/loader/app/build.gradle.kts
+@@ -18,19 +18,22 @@ android {
+         versionCode = 1
+         versionName = "1.0.0"
+ 
+-        // The published bundle. Pass -Pendcord.bundleUrl=http://10.0.2.2:4040/endcord.min.js to test a local build.
++        // The published bundle. Pass -Pendcord.bundleUrl=http://10.0.2.2:4040/vyrcord.min.js to test a local build.
+         val bundleUrl = providers.gradleProperty("endcord.bundleUrl")
+-            .orElse("https://raw.githubusercontent.com/vyrcord/android/android-builds/endcord.min.js")
++            .orElse("https://raw.githubusercontent.com/vyrcord/android/android-builds/vyrcord.min.js")
+             .get()
++        val bundleSequence = providers.gradleProperty("vyrcord.bundleSequence").orElse("0").get().toLong()
++        require(bundleSequence >= 0)
++        buildConfigField("long", "BUNDLE_SEQUENCE", "${bundleSequence}L")
+         buildConfigField("String", "BUNDLE_URL", "\"$bundleUrl\"")
+ 
+         // The key signed bundle releases are checked with (bundle/scripts/sign-release.mjs). With requireSigned, a
+         // published bundle without a signed release is refused too.
+-        val releaseKey = providers.gradleProperty("endcord.releaseKey")
++        val releaseKey = providers.gradleProperty("vyrcord.releaseKey")
+             .orElse(providers.fileContents(rootProject.layout.projectDirectory.file("../../bundle/release-key.pub")).asText)
+             .get().trim()
+         buildConfigField("String", "RELEASE_KEY", "\"$releaseKey\"")
+-        val requireSigned = providers.gradleProperty("endcord.requireSigned").orElse("true").get().toBoolean()
++        val requireSigned = providers.gradleProperty("vyrcord.requireSigned").orElse("true").get().toBoolean()
+         buildConfigField("boolean", "REQUIRE_SIGNED", requireSigned.toString())
+     }
+ 
 diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt
 index 9f4362f..0760858 100644
 --- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt
@@ -672,6 +807,32 @@ index 9f4362f..0760858 100644
       */
      const val FALLBACK_BUNDLE_ASSET = "assets://revenge.bundle"
  }
+diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/BundleRelease.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/BundleRelease.kt
+index c89615a..eb9b5dd 100644
+--- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/BundleRelease.kt
++++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/BundleRelease.kt
+@@ -20,7 +20,7 @@ private data class ReleaseManifest(
+ private data class ReleaseFile(val size: Long, val sha256: String, val url: String? = null)
+ 
+ /**
+- * A published bundle's endcord-release.json, once its signature is checked against the public key the loader is built
++ * A published bundle's vyrcord-release.json, once its signature is checked against the public key the loader is built
+  * with (bundle/scripts/sign-release.mjs writes both). The server only stores it: it can't change what a release says.
+  */
+ class BundleRelease private constructor(
+diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrl.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrl.kt
+index f8e7318..55d3b3b 100644
+--- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrl.kt
++++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrl.kt
+@@ -38,7 +38,7 @@ internal fun savedSourceText(url: String, etag: String?): String = if (etag != n
+ 
+ private fun isLink(line: String) = line.startsWith("https://", ignoreCase = true) || line.startsWith("http://", ignoreCase = true)
+ 
+-private val PUBLISHED_BYTECODE_NAME = Regex("""endcord\.v\d+\.hbc""")
++private val PUBLISHED_BYTECODE_NAME = Regex("""vyrcord\.v\d+\.hbc""")
+ 
+ /**
+  * Whether [url] is one the published bundle is fetched from ([RevengeUpdater]'s bundle URLs): [defaultUrl] itself, or
 diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeBundleManifest.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeBundleManifest.kt
 index 35bc3f6..cb9986c 100644
 --- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeBundleManifest.kt
@@ -693,10 +854,10 @@ index 35bc3f6..cb9986c 100644
      runCatching {
          XModuleResources.createInstance(modulePath, null)
 diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt
-index fbca741..0dda1ad 100644
+index fbca741..7d50e41 100644
 --- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt
 +++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt
-@@ -1,90 +1,15 @@
+@@ -1,90 +1,26 @@
  package io.github.revenge.xposed.tweaks
  
  import io.github.revenge.xposed.RevengeConstants
@@ -709,7 +870,8 @@ index fbca741..0dda1ad 100644
 -import io.github.revenge.xposed.tweaks.plugins.repos.sha256Hex
 -import kotlinx.coroutines.runBlocking
 -import kotlinx.coroutines.withTimeout
--import java.io.File
++
+ import java.io.File
 -import java.util.concurrent.ConcurrentHashMap
  
 -/**
@@ -722,7 +884,7 @@ index fbca741..0dda1ad 100644
 - * 4. Loads `cache/revenge/bundle.js` (downloaded copy) if present and, when it is bytecode, of this Discord's version.
 - * 5. Falls back to the in-APK `assets://revenge.bundle` asset shipped with this module.
 - */
-+/** Loads only the bundle included in this signed APK. */
++/** Loads a verified local update, with the signed APK's embedded bundle available offline. */
  val revengeScriptLoader by tweak {
 -    val dataDir = appInfo.dataDir
 -    val debuggable = appInfo.isDebuggable
@@ -764,7 +926,19 @@ index fbca741..0dda1ad 100644
 -        for (f in plan.refused) {
 -            if (refusedPreloadsLogged.add(f.absolutePath)) {
 -                log.w("Not running a preload Endcord didn't put there (not a developer's own build of the app): ${f.absolutePath}")
--            }
++    registerScriptInjector { scope ->
++        runCatching {
++            if (RevengeUpdater.hasUsableBundle()) RevengeUpdater.beforeBundleLoad()
++            if (RevengeUpdater.hasUsableBundle()) {
++                val script = File(appInfo.dataDir, RevengeConstants.CACHE_DIR)
++                    .resolve(RevengeConstants.MAIN_SCRIPT_FILE)
++                RevengeUpdater.bundleLoaded = true
++                RevengeUpdater.noteLoaded("downloaded")
++                scope.runFile(script.absolutePath)
++            } else {
++                RevengeUpdater.noteLoaded("builtin")
++                scope.runAsset(RevengeConstants.FALLBACK_BUNDLE_ASSET)
+             }
 -        }
 -        for (f in plan.run) {
 -            log.d("Running preload: ${f.absolutePath}")
@@ -782,21 +956,91 @@ index fbca741..0dda1ad 100644
 -        } else {
 -            log.i("No downloaded bundle that runs on this Discord; falling back to ${RevengeConstants.FALLBACK_BUNDLE_ASSET}")
 -            RevengeUpdater.noteLoaded("builtin")
-+    registerScriptInjector { scope ->
-+        runCatching {
-             scope.runAsset(RevengeConstants.FALLBACK_BUNDLE_ASSET)
+-            scope.runAsset(RevengeConstants.FALLBACK_BUNDLE_ASSET)
 -        }
 -    } catch (e: Throwable) {
 -        log.e("Unable to run Endcord scripts", e)
-+            RevengeUpdater.noteLoaded("builtin")
-+        }.onFailure { scope.tweakLog.e("Unable to load the embedded Vyrcord bundle", it) }
++        }.onFailure { scope.tweakLog.e("Unable to load the Vyrcord bundle", it) }
      }
  }
 diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt
-index 83b0603..ce95e8e 100644
+index 83b0603..f51eb65 100644
 --- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt
 +++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt
-@@ -610,18 +610,8 @@ object RevengeUpdater {
+@@ -63,8 +63,8 @@ object RevengeUpdater {
+     private val CUSTOM_URL_ANSWER_TIMEOUT = 2.minutes
+     private const val ETAG_PATH = "etag.txt"
+     private const val CONFIG_PATH = "loader.json"
+-    private const val RELEASE_MANIFEST = "endcord-release.json"
+-    private const val RELEASE_SIGNATURE = "endcord-release.sig"
++    private const val RELEASE_MANIFEST = "vyrcord-release.json"
++    private const val RELEASE_SIGNATURE = "vyrcord-release.sig"
+     private const val RELEASE_SEQUENCE = "release-sequence"
+     /** Where the Endcord bundle is published; overridable at build time with `-Pendcord.bundleUrl=...` for testing. */
+     private const val DEFAULT_BUNDLE_URL = BuildConfig.BUNDLE_URL
+@@ -188,7 +188,7 @@ object RevengeUpdater {
+     }
+ 
+     /** The custom bundle link the config turns on, when it's a link that may be fetched from at all */
+-    private fun configuredCustomUrl(): String? = config.customLoadUrl.takeIf { it.enabled && (BuildConfig.DEBUG || !runsOnAndroid) }
++    private fun configuredCustomUrl(): String? = config.customLoadUrl.takeIf { it.enabled && !runsOnAndroid }
+         ?.url?.takeIf { isRepoUrl(it) }
+ 
+     /**
+@@ -240,14 +240,14 @@ object RevengeUpdater {
+     /** The name a release lists [bytes] under: the bytecode by its version, or the plain JS bundle's */
+     private fun publishedName(bytes: ByteArray): String {
+         val version = HermesBytecode.versionOf(bytes)
+-        return if (version != null) "endcord.v$version.hbc" else DEFAULT_BUNDLE_URL.substringAfterLast('/')
++        return if (version != null) "vyrcord.v$version.hbc" else DEFAULT_BUNDLE_URL.substringAfterLast('/')
+     }
+ 
+     /** Whether the saved release's signature is valid and it lists [bytes] as the bundle they are */
+     private fun savedReleaseLists(bytes: ByteArray): Boolean {
+         if (!releaseManifest.isFile || !releaseSignature.isFile) return false
+         val release = BundleRelease.parse(releaseManifest.readBytes(), releaseSignature.readBytes()) ?: return false
+-        return release.lists(publishedName(bytes), bytes)
++        return release.sequence >= BuildConfig.BUNDLE_SEQUENCE && release.lists(publishedName(bytes), bytes)
+     }
+ 
+     /**
+@@ -278,7 +278,8 @@ object RevengeUpdater {
+     }
+ 
+     /** The highest release sequence accepted: the larger of its copies ([ReleaseSequence]) */
+-    fun acceptedSequence(): Long = if (::releaseSequence.isInitialized) releaseSequence.accepted() else 0L
++    fun acceptedSequence(): Long = maxOf(BuildConfig.BUNDLE_SEQUENCE,
++        if (::releaseSequence.isInitialized) releaseSequence.accepted() else 0L)
+ 
+     /**
+      * Just before the downloaded bundle runs: counts the load, and puts the previous bundle back when the new one didn't
+@@ -364,7 +365,7 @@ object RevengeUpdater {
+      */
+     private fun bundleUrls(): List<String> {
+         customUrl()?.let { return listOf(it) }
+-        val bytecode = bytecodeVersion?.let { DEFAULT_BUNDLE_URL.substringBeforeLast('/') + "/endcord.v$it.hbc" }
++        val bytecode = bytecodeVersion?.let { DEFAULT_BUNDLE_URL.substringBeforeLast('/') + "/vyrcord.v$it.hbc" }
+         return listOfNotNull(bytecode, DEFAULT_BUNDLE_URL)
+     }
+ 
+@@ -384,7 +385,7 @@ object RevengeUpdater {
+         } catch (e: Throwable) {
+             log.e("Failed to download script", e)
+             // With a downloaded copy Endcord still starts, so a failed update check (offline, say) stays quiet
+-            if (userInitiated || !hasUsableBundle()) showErrorDialog(e)
++            if (userInitiated) showErrorDialog(e)
+         } finally {
+             _downloadReady.complete(Unit)
+         }
+@@ -397,6 +398,7 @@ object RevengeUpdater {
+         else if (hasUsableBundle()) TIMEOUT_CACHED.inWholeMilliseconds else TIMEOUT.inWholeMilliseconds
+         val published = loadsPublishedBundle()
+         val signed = if (published) fetchRelease(timeout) else null
++        if (signed?.release?.sequence == BuildConfig.BUNDLE_SEQUENCE && BuildConfig.BUNDLE_SEQUENCE > 0) return
+         // Checked and kept under the boot guard's lock: a rollback at start mustn't put another bundle back between
+         if (signed != null && hasUsableBundle() && bootGuard.withLock {
+                 val current = bundle.readBytes()
+@@ -610,18 +612,12 @@ object RevengeUpdater {
      }
  }
  
@@ -804,19 +1048,19 @@ index 83b0603..ce95e8e 100644
 - * Wires [RevengeUpdater] into the lifecycle. Loads the loader config once the target [android.content.Context]
 - * is available, then kicks off the first download.
 - */
-+// Initializes local state for the diagnostics bridge without scheduling network work.
++// Checks for a signed bundle in the background while the embedded bundle is available offline.
  val revengeUpdater by tweak {
 -    RevengeUpdater.init(appInfo.dataDir, debuggable = appInfo.isDebuggable)
 -
--    withAppContext { ctx ->
--        RevengeUpdater.attachContext(ctx)
--        RevengeUpdater.bytecodeVersion = HermesBytecode.version(ctx)
++    RevengeUpdater.init(appInfo.dataDir, debuggable = false)
+     withAppContext { ctx ->
+         RevengeUpdater.attachContext(ctx)
+         RevengeUpdater.bytecodeVersion = HermesBytecode.version(ctx)
 -        RevengeUpdater.downloadScript(userInitiated = false, showDialog = false)
--    }
++        RevengeUpdater.downloadScript(showDialog = false)
+     }
 -
 -    withAppActivity { activity -> RevengeUpdater.askAboutCustomUrl(activity) }
-+    RevengeUpdater.init(appInfo.dataDir, debuggable = false)
-+    withAppContext { ctx -> RevengeUpdater.attachContext(ctx) }
  }
 diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/base/ScriptLoader.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/base/ScriptLoader.kt
 index 9b5d813..8e44d9b 100644
@@ -831,6 +1075,318 @@ index 9b5d813..8e44d9b 100644
       */
      fun runAsset(name: String) {
          if (!::resources.isInitialized) {
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/PrivateConnectionTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/PrivateConnectionTest.kt
+index 040ec92..0507ca2 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/PrivateConnectionTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/PrivateConnectionTest.kt
+@@ -118,8 +118,8 @@ class PrivateConnectionTest {
+ 
+     @Test
+     fun `this machine itself still works, as developers serve their builds from it`() {
+-        assertEquals(200 to "ok", get(client, "http://127.0.0.1:${server.port}/endcord.min.js"))
+-        assertEquals(200 to "ok", get(client, "http://localhost:${server.port}/endcord.min.js"))
++        assertEquals(200 to "ok", get(client, "http://127.0.0.1:${server.port}/vyrcord.min.js"))
++        assertEquals(200 to "ok", get(client, "http://localhost:${server.port}/vyrcord.min.js"))
+     }
+ 
+     @Test
+@@ -130,8 +130,8 @@ class PrivateConnectionTest {
+ 
+     @Test
+     fun `the loader's client still fetches from this machine`() = runBlocking {
+-        assertEquals("ok", httpClient.get("http://127.0.0.1:${server.port}/endcord.min.js").bodyAsText())
+-        assertEquals("ok", httpClient.get("http://localhost:${server.port}/endcord.min.js").bodyAsText())
++        assertEquals("ok", httpClient.get("http://127.0.0.1:${server.port}/vyrcord.min.js").bodyAsText())
++        assertEquals("ok", httpClient.get("http://localhost:${server.port}/vyrcord.min.js").bodyAsText())
+     }
+ 
+     @Test
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/AttackBootGuardTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/AttackBootGuardTest.kt
+index 786d6bc..8586fda 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/AttackBootGuardTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/AttackBootGuardTest.kt
+@@ -24,8 +24,8 @@ class AttackBootGuardTest {
+     private var clock = 1_000_000_000L
+     private val guard = BundleBootGuard(dir) { clock }
+     private val bundle = File(dir, "bundle.js")
+-    private val manifest = File(dir, "endcord-release.json")
+-    private val signature = File(dir, "endcord-release.sig")
++    private val manifest = File(dir, "vyrcord-release.json")
++    private val signature = File(dir, "vyrcord-release.sig")
+     private val companions = listOf(manifest, signature)
+ 
+     @AfterTest
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardClockTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardClockTest.kt
+index 384adb4..0bd1e89 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardClockTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardClockTest.kt
+@@ -15,7 +15,7 @@ class BootGuardClockTest {
+     private var clock = 1_000_000_000_000L
+     private val guard = BundleBootGuard(dir) { clock }
+     private val bundle = File(dir, "bundle.js")
+-    private val companions = listOf(File(dir, "endcord-release.json"), File(dir, "endcord-release.sig"))
++    private val companions = listOf(File(dir, "vyrcord-release.json"), File(dir, "vyrcord-release.sig"))
+     private val day = BundleBootGuard.REJECTED_FOR_MS
+ 
+     @AfterTest
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardTrustTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardTrustTest.kt
+index e0e268e..150f4fe 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardTrustTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BootGuardTrustTest.kt
+@@ -26,8 +26,8 @@ class BootGuardTrustTest {
+     }
+     private val guard = BundleBootGuard(dir, trusted) { clock }
+     private val bundle = File(dir, "bundle.js")
+-    private val manifest = File(dir, "endcord-release.json")
+-    private val signature = File(dir, "endcord-release.sig")
++    private val manifest = File(dir, "vyrcord-release.json")
++    private val signature = File(dir, "vyrcord-release.sig")
+     private val companions = listOf(manifest, signature)
+ 
+     @AfterTest
+@@ -65,8 +65,8 @@ class BootGuardTrustTest {
+         // current bundle failed three times
+         val previous = File(dir, "previous").apply { mkdirs() }
+         File(previous, "bundle.js").writeText("old")
+-        File(previous, "endcord-release.json").writeText("release 1")
+-        File(previous, "endcord-release.sig").writeText("sig of release 1")
++        File(previous, "vyrcord-release.json").writeText("release 1")
++        File(previous, "vyrcord-release.sig").writeText("sig of release 1")
+         File(dir, "bundle-boot.json").writeText(
+             RevengeJson.encodeToString(BundleBootGuard.State.serializer(), BundleBootGuard.State(bundle = sha256Hex("current".toByteArray()), loads = 3))
+         )
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardReplaceTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardReplaceTest.kt
+index fd7ba61..761bea6 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardReplaceTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardReplaceTest.kt
+@@ -18,8 +18,8 @@ class BundleBootGuardReplaceTest {
+     private var clock = 1_000_000L
+     private val guard = BundleBootGuard(dir) { clock }
+     private val bundle = File(dir, "bundle.js")
+-    private val manifest = File(dir, "endcord-release.json")
+-    private val signature = File(dir, "endcord-release.sig")
++    private val manifest = File(dir, "vyrcord-release.json")
++    private val signature = File(dir, "vyrcord-release.sig")
+     private val etag = File(dir, "etag.txt")
+     private val companions = listOf(manifest, signature)
+ 
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardTest.kt
+index 562bb8c..bd153f8 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleBootGuardTest.kt
+@@ -14,8 +14,8 @@ class BundleBootGuardTest {
+     private var clock = 1_000_000L
+     private val guard = BundleBootGuard(dir) { clock }
+     private val bundle = File(dir, "bundle.js")
+-    private val manifest = File(dir, "endcord-release.json")
+-    private val signature = File(dir, "endcord-release.sig")
++    private val manifest = File(dir, "vyrcord-release.json")
++    private val signature = File(dir, "vyrcord-release.sig")
+     private val companions = listOf(manifest, signature)
+ 
+     @AfterTest
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleReleaseNameTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleReleaseNameTest.kt
+index 6a1ace1..7915676 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleReleaseNameTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/BundleReleaseNameTest.kt
+@@ -24,9 +24,9 @@ class BundleReleaseNameTest {
+               "sequence": 42,
+               "commit": "abc",
+               "files": {
+-                "endcord.min.js": ${entry(js, "https://example/abc/endcord.min.js")},
+-                "endcord.v96.hbc": ${entry(hbc)},
+-                "endcord-xposed.apk": ${entry(apk)}
++                "vyrcord.min.js": ${entry(js, "https://example/abc/vyrcord.min.js")},
++                "vyrcord.v96.hbc": ${entry(hbc)},
++                "vyrcord-loader.apk": ${entry(apk)}
+               }
+             }
+             """.trimIndent().toByteArray()
+@@ -35,23 +35,23 @@ class BundleReleaseNameTest {
+ 
+     @Test
+     fun `a file counts only as the file the release lists it as`() {
+-        assertTrue(release.lists("endcord.min.js", js))
+-        assertTrue(release.lists("endcord.v96.hbc", hbc))
+-        assertTrue(release.lists("endcord-xposed.apk", apk))
++        assertTrue(release.lists("vyrcord.min.js", js))
++        assertTrue(release.lists("vyrcord.v96.hbc", hbc))
++        assertTrue(release.lists("vyrcord-loader.apk", apk))
+ 
+         // The loader's APK, or the other bundle, served in the bundle's place
+-        assertFalse(release.lists("endcord.min.js", apk))
+-        assertFalse(release.lists("endcord.min.js", hbc))
+-        assertFalse(release.lists("endcord.v96.hbc", js))
+-        assertFalse(release.lists("endcord.v94.hbc", hbc))
+-        assertFalse(release.lists("endcord.min.js", js + 0.toByte()))
++        assertFalse(release.lists("vyrcord.min.js", apk))
++        assertFalse(release.lists("vyrcord.min.js", hbc))
++        assertFalse(release.lists("vyrcord.v96.hbc", js))
++        assertFalse(release.lists("vyrcord.v94.hbc", hbc))
++        assertFalse(release.lists("vyrcord.min.js", js + 0.toByte()))
+     }
+ 
+     @Test
+     fun `what else a release says`() {
+         assertEquals(42L, release.sequence)
+-        assertEquals("https://example/abc/endcord.min.js", release.pinnedUrlOf("endcord.min.js"))
+-        assertNull(release.pinnedUrlOf("endcord.v96.hbc"))
++        assertEquals("https://example/abc/vyrcord.min.js", release.pinnedUrlOf("vyrcord.min.js"))
++        assertNull(release.pinnedUrlOf("vyrcord.v96.hbc"))
+         assertNull(BundleRelease.ofVerifiedManifest("""{ "format": 2, "sequence": 1, "files": {} }""".toByteArray()))
+         assertNull(BundleRelease.ofVerifiedManifest("not json".toByteArray()))
+         // Without the key the loader is built with checked, nothing is taken
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrlTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrlTest.kt
+index f07a75f..de49053 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrlTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrlTest.kt
+@@ -50,12 +50,12 @@ class CustomBundleUrlTest {
+     @Test
+     fun `only where the bundle is published counts as published`() {
+         assertTrue(isPublishedBundleUrl(published, published))
+-        assertTrue(isPublishedBundleUrl("$folder/endcord.v96.hbc", published))
++        assertTrue(isPublishedBundleUrl("$folder/vyrcord.v96.hbc", published))
+         assertFalse(isPublishedBundleUrl("$folder/evil.js", published))
+-        assertFalse(isPublishedBundleUrl("$folder/sub/endcord.v96.hbc", published))
+-        assertFalse(isPublishedBundleUrl("$folder/endcord.v96.hbc/../evil.js", published))
+-        assertFalse(isPublishedBundleUrl("https://evil.example/endcord.v96.hbc", published))
+-        assertFalse(isPublishedBundleUrl("$folder-evil/endcord.v96.hbc", published))
++        assertFalse(isPublishedBundleUrl("$folder/sub/vyrcord.v96.hbc", published))
++        assertFalse(isPublishedBundleUrl("$folder/vyrcord.v96.hbc/../evil.js", published))
++        assertFalse(isPublishedBundleUrl("https://evil.example/vyrcord.v96.hbc", published))
++        assertFalse(isPublishedBundleUrl("$folder-evil/vyrcord.v96.hbc", published))
+         assertFalse(isPublishedBundleUrl(custom, published))
+     }
+ 
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdaterGuardTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdaterGuardTest.kt
+index 79ff7de..ccd3bbb 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdaterGuardTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdaterGuardTest.kt
+@@ -16,7 +16,7 @@ class RevengeUpdaterGuardTest {
+     private val cacheDir = File(dataDir, RevengeConstants.CACHE_DIR).apply { mkdirs() }
+     private val bundle = File(cacheDir, RevengeConstants.MAIN_SCRIPT_FILE)
+     private val etag = File(cacheDir, "etag.txt")
+-    private val releaseFiles = listOf(File(cacheDir, "endcord-release.json"), File(cacheDir, "endcord-release.sig"))
++    private val releaseFiles = listOf(File(cacheDir, "vyrcord-release.json"), File(cacheDir, "vyrcord-release.sig"))
+     private val guard = BundleBootGuard(cacheDir)
+ 
+     @AfterTest
+@@ -66,7 +66,7 @@ class RevengeUpdaterGuardTest {
+     @Test
+     fun `the published bundle that comes back is reported as what it is, and its ETag goes`() {
+         publishedThen("a bad update")
+-        etag.writeText("https://example/endcord.min.js\n\"bad\"")
++        etag.writeText("https://example/vyrcord.min.js\n\"bad\"")
+ 
+         repeat(BundleBootGuard.FAILED_LOADS_BEFORE_ROLLBACK) {
+             start()
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/bridge/BridgeFsPolicyTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/bridge/BridgeFsPolicyTest.kt
+index fab002c..2f23a6a 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/bridge/BridgeFsPolicyTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/bridge/BridgeFsPolicyTest.kt
+@@ -88,8 +88,8 @@ class BridgeFsPolicyTest {
+             "$cache/revenge/bundle.js",
+             "$cache/revenge/etag.txt",
+             "$cache/revenge/manifest.json",
+-            "$cache/revenge/endcord-release.json",
+-            "$cache/revenge/endcord-release.sig",
++            "$cache/revenge/vyrcord-release.json",
++            "$cache/revenge/vyrcord-release.sig",
+             "$cache/revenge/bundle-boot.json",
+             "$cache/revenge/previous/bundle.js",
+             "$cache/revenge/candidate",
+@@ -122,7 +122,7 @@ class BridgeFsPolicyTest {
+             "$files/pyoncord/release-sequence.bak",
+             "$files/pyoncord/release-sequence.tmp",
+             "$cache/revenge/bundle.js.bak",
+-            "$cache/revenge/endcord-release.json.new",
++            "$cache/revenge/vyrcord-release.json.new",
+         )) refused(path, BridgeFsAccess.WRITE)
+         // Only those named after it
+         allowed("$files/pyoncord/loader.jsonx", BridgeFsAccess.WRITE)
+diff --git a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/plugins/repos/LocalAddressRepoUrlTest.kt b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/plugins/repos/LocalAddressRepoUrlTest.kt
+index e96246a..49c43d1 100644
+--- a/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/plugins/repos/LocalAddressRepoUrlTest.kt
++++ b/android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/plugins/repos/LocalAddressRepoUrlTest.kt
+@@ -9,11 +9,11 @@ class LocalAddressRepoUrlTest {
+     @Test
+     fun `https links and the developer's own machine`() {
+         for (url in listOf(
+-            "https://raw.githubusercontent.com/Endcord/endcord-mobile/builds-next/endcord.min.js",
++            "https://raw.githubusercontent.com/Endcord/endcord-mobile/builds-next/vyrcord.min.js",
+             "https://8.8.8.8/x.js",
+             "https://[2606:4700:4700::1111]/x.js",
+-            "http://localhost:4040/endcord.min.js",
+-            "http://10.0.2.2:4040/endcord.min.js",
++            "http://localhost:4040/vyrcord.min.js",
++            "http://10.0.2.2:4040/vyrcord.min.js",
+             "http://127.0.0.1/x",
+             "http://[::1]:4040/x",
+         )) assertTrue(isRepoUrl(url), url)
+diff --git a/android/release/publish.sh b/android/release/publish.sh
+index 27bc6aa..0d0c797 100644
+--- a/android/release/publish.sh
++++ b/android/release/publish.sh
+@@ -3,7 +3,7 @@ set -euo pipefail
+ : "${VYRCORD_VERSION:?Missing release version}"
+ : "${RUNNER_TEMP:?Missing runner temp directory}"
+ : "${GITHUB_SHA:?Missing source revision}"
+-: "${ENDCORD_RELEASE_KEY:?Missing manifest signing key}"
++: "${VYRCORD_RELEASE_KEY:?Missing manifest signing key}"
+ 
+ tag="android-installer-v$VYRCORD_VERSION"
+ git fetch origin '+refs/heads/android-builds:refs/remotes/origin/android-builds' || {
+@@ -26,27 +26,33 @@ fi
+ 
+ out=$(mktemp -d "$RUNNER_TEMP/vyrcord-publish.XXXXXX")
+ channel=$(mktemp -d "$RUNNER_TEMP/vyrcord-channel.XXXXXX")
+-cp bundle/dist/endcord.min.js bundle/dist/endcord.v*.hbc "$out/"
+-cp "$RUNNER_TEMP/endcord-xposed.apk" "$out/"
++cp bundle/dist/endcord.min.js "$out/vyrcord.min.js"
++for file in bundle/dist/endcord.v*.hbc; do
++  [[ -f "$file" ]] || continue
++  name=$(basename "$file")
++  cp "$file" "$out/vyrcord${name#endcord}"
++done
++cp "$RUNNER_TEMP/vyrcord-loader.apk" "$out/"
+ cp "$RUNNER_TEMP/Vyrcord-Installer.apk" "$out/"
+-ENDCORD_RELEASE_BASE_URL="https://github.com/vyrcord/android/releases/download/$tag/" \
++VYRCORD_RELEASE_SEQUENCE="$(node -e 'console.log(process.argv[1].split(".").reduce((a,b)=>a*1000+Number(b),0))' "$VYRCORD_VERSION")" \
++VYRCORD_RELEASE_BASE_URL="https://github.com/vyrcord/android/releases/download/$tag/" \
+   node bundle/scripts/sign-release.mjs "$out"
+ node --input-type=module - "$out" "$VYRCORD_VERSION" <<'JS'
+ import { readFileSync, writeFileSync } from "node:fs";
+ import { join } from "node:path";
+ const [, , out, version] = process.argv;
+-const release = JSON.parse(readFileSync(join(out, "endcord-release.json"), "utf8"));
++const release = JSON.parse(readFileSync(join(out, "vyrcord-release.json"), "utf8"));
+ writeFileSync(join(out, "data.json"), JSON.stringify({
+     version, sequence: release.sequence, commit: process.env.GITHUB_SHA,
+     builtAt: new Date().toISOString(),
+-    bundle: "endcord.min.js", loader: "endcord-xposed.apk",
++    bundle: "vyrcord.min.js", loader: "vyrcord-loader.apk",
+     installer: "Vyrcord-Installer.apk", loaderVersion: version,
+     loaderVersionCode: version.split(".").reduce((n, part) => n * 1000 + Number(part), 0),
+ }, null, 2) + "\n");
+ JS
+ 
+ # The private key is used only for signing. Asset publication receives the repository token.
+-unset ENDCORD_RELEASE_KEY
++unset VYRCORD_RELEASE_KEY
+ gh release create "$tag" "$out"/* --target "$GITHUB_SHA" --title "Vyrcord Android $VYRCORD_VERSION" --generate-notes --latest=false
+ if git show-ref --verify --quiet refs/remotes/origin/android-builds; then
+   git worktree add --detach "$channel" origin/android-builds
+@@ -54,8 +60,8 @@ else
+   git worktree add --detach "$channel" "$GITHUB_SHA"
+   git -C "$channel" switch --orphan android-builds
+ fi
+-cp "$out"/{data.json,endcord-release.json,endcord-release.sig} "$channel/"
+-git -C "$channel" add data.json endcord-release.json endcord-release.sig
++cp "$out"/{data.json,vyrcord-release.json,vyrcord-release.sig} "$channel/"
++git -C "$channel" add data.json vyrcord-release.json vyrcord-release.sig
+ git -C "$channel" -c user.name='github-actions[bot]' \
+   -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+   commit -m "Vyrcord Android $VYRCORD_VERSION"
 diff --git a/bundle/bun.lock b/bundle/bun.lock
 index 682217c..d5d2cc4 100644
 --- a/bundle/bun.lock
@@ -887,6 +1443,78 @@ index c47a7c3..abbda94 100644
          "spitroast": "^1.4.4",
          "type-fest": "^4.41.0"
      },
+diff --git a/bundle/scripts/sign-release.mjs b/bundle/scripts/sign-release.mjs
+index fe1199e..2c2f2de 100644
+--- a/bundle/scripts/sign-release.mjs
++++ b/bundle/scripts/sign-release.mjs
+@@ -1,28 +1,28 @@
+-// Signs a published build: writes endcord-release.json, the SHA-256 and size of each bundle and APK in a folder with a
+-// sequence number that only goes up, and endcord-release.sig, its ECDSA P-256 / SHA-256 signature. The loaders check
++// Signs a published build: writes vyrcord-release.json, the SHA-256 and size of each bundle and APK in a folder with a
++// sequence number that only goes up, and vyrcord-release.sig, its ECDSA P-256 / SHA-256 signature. The loaders check
+ // their bundle against both with the public key they're built with (release-key.pub), and the installer checks the
+ // loader and the installers it downloads the same way, so whoever can change the files on the server still can't make
+ // a loader run them or the installer patch them in, or an older signed build again.
+ //
+-// With ENDCORD_RELEASE_BASE_URL, each bundle also gets the address it has at that base. The branch's own addresses are
++// With VYRCORD_RELEASE_BASE_URL, each bundle also gets the address it has at that base. The branch's own addresses are
+ // cached for minutes, each file on its own, so right after a deploy a new manifest can meet an old bundle; an address
+ // of the commit itself never changes, so a manifest and the bundles it lists always come from the same build.
+ //
+-//   ENDCORD_RELEASE_KEY=<PEM private key> node scripts/sign-release.mjs <folder>
++//   VYRCORD_RELEASE_KEY=<PEM private key> node scripts/sign-release.mjs <folder>
+ 
+ import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+ import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+ import path from "node:path";
+ 
+ const [folder] = process.argv.slice(2);
+-const pem = process.env.ENDCORD_RELEASE_KEY;
+-if (!folder || !pem) throw new Error("Usage: ENDCORD_RELEASE_KEY=<PEM> node scripts/sign-release.mjs <folder>");
++const pem = process.env.VYRCORD_RELEASE_KEY ?? (process.env.VYRCORD_RELEASE_KEY_FILE ? readFileSync(process.env.VYRCORD_RELEASE_KEY_FILE, "utf8") : undefined);
++if (!folder || !pem) throw new Error("Usage: VYRCORD_RELEASE_KEY=<PEM> node scripts/sign-release.mjs <folder>");
+ 
+ const key = createPrivateKey(pem);
+-const baseUrl = process.env.ENDCORD_RELEASE_BASE_URL;
++const baseUrl = process.env.VYRCORD_RELEASE_BASE_URL;
+ /** @type {Record<string, { size: number; sha256: string; url?: string; }>} */
+ const files = {};
+-const PUBLISHED = /^(Vyrcord-Installer\.apk|endcord(\.v\d+\.hbc|\.min\.js)|endcord-(xposed|installer|classic-installer)\.apk)$/;
++const PUBLISHED = /^(Vyrcord-Installer\.apk|vyrcord(\.v\d+\.hbc|\.min\.js)|vyrcord-loader\.apk)$/;
+ for (const name of readdirSync(folder).filter(n => PUBLISHED.test(n)).sort()) {
+     const file = path.join(folder, name);
+     files[name] = {
+@@ -31,22 +31,24 @@ for (const name of readdirSync(folder).filter(n => PUBLISHED.test(n)).sort()) {
+         ...baseUrl ? { url: new URL(name, baseUrl).href } : {},
+     };
+ }
+-if (!files["endcord.min.js"]) throw new Error(`No endcord.min.js in ${folder}`);
++if (!files["vyrcord.min.js"]) throw new Error(`No vyrcord.min.js in ${folder}`);
++
++const sequence = Number(process.env.VYRCORD_RELEASE_SEQUENCE ?? Math.floor(Date.now() / 1000));
++if (!Number.isSafeInteger(sequence) || sequence <= 0) throw new Error("Invalid release sequence");
+ 
+ const manifest = Buffer.from(JSON.stringify({
+     format: 1,
+-    // Seconds since 1970: every build's is higher than the last's
+-    sequence: Number(process.env.ENDCORD_RELEASE_SEQUENCE ?? Math.floor(Date.now() / 1000)),
++    sequence,
+     commit: process.env.GITHUB_SHA ?? "local",
+     files,
+ }, null, 4));
+ const signature = sign("sha256", manifest, key);
+ 
+ // A key that isn't the one the loaders trust would leave every update refused, so a build with it stops here
+-const trusted = process.env.ENDCORD_RELEASE_PUBLIC_KEY_FILE ?? new URL("../release-key.pub", import.meta.url);
++const trusted = process.env.VYRCORD_RELEASE_PUBLIC_KEY_FILE ?? new URL("../release-key.pub", import.meta.url);
+ const publicKey = createPublicKey({ key: Buffer.from(readFileSync(trusted, "utf8").trim(), "base64"), format: "der", type: "spki" });
+ if (!verify("sha256", manifest, publicKey, signature)) throw new Error("This key doesn't match release-key.pub");
+ 
+-writeFileSync(path.join(folder, "endcord-release.json"), manifest);
+-writeFileSync(path.join(folder, "endcord-release.sig"), signature);
++writeFileSync(path.join(folder, "vyrcord-release.json"), manifest);
++writeFileSync(path.join(folder, "vyrcord-release.sig"), signature);
+ console.log(`Signed ${Object.keys(files).join(", ")}`);
 diff --git a/bundle/shims/depsModule.ts b/bundle/shims/depsModule.ts
 index 54c516c..cccc4d5 100644
 --- a/bundle/shims/depsModule.ts

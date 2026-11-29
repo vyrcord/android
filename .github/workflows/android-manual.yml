@@ -1,21 +1,31 @@
-name: Vyrcord Android manual APK
+name: Vyrcord Android signed build
 on:
   push:
-    branches: ['android-manual/v*']
+    branches: ['android-signed/v*']
   workflow_dispatch:
     inputs:
       version:
-        description: Android version (for example 0.2.4)
+        description: Android version (for example 0.2.6)
         required: true
         type: string
+      publish:
+        description: Publish this signed GitHub release and update channel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: vyrcord-android-${{ inputs.publish && 'production' || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   apk:
     runs-on: ubuntu-latest
     environment: android-release
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Restore native source and apply manual-build changes
@@ -23,13 +33,39 @@ jobs:
           bash native-source/restore.sh
           git apply --check native-source/manual-build.patch
           git apply native-source/manual-build.patch
+          python3 native-source/brand.py
       - name: Set Android version
         env:
           REQUESTED: ${{ inputs.version || github.ref_name }}
         run: |
-          version="${REQUESTED#android-manual/v}"
+          version="${REQUESTED#android-signed/v}"
           [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]
           echo "VYRCORD_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Prepare manifest signing key
+        env:
+          MANIFEST_KEY: ${{ secrets.ANDROID_MANIFEST_PRIVATE_KEY }}
+          INSTALLER_KEYSTORE: ${{ secrets.ANDROID_INSTALLER_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_INSTALLER_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_INSTALLER_KEY_ALIAS }}
+          PUBLISH: ${{ inputs.publish || false }}
+        run: |
+          umask 077
+          signing_key="$RUNNER_TEMP/vyrcord-manifest.pem"
+          if [[ "$PUBLISH" == true ]]; then
+            : "${INSTALLER_KEYSTORE:?Missing permanent Android keystore}"
+            : "${STORE_PASSWORD:?Missing Android keystore password}"
+            : "${KEY_ALIAS:?Missing Android keystore alias}"
+            : "${MANIFEST_KEY:?Missing permanent P-256 manifest private key}"
+          fi
+          if [[ -n "$MANIFEST_KEY" ]]; then
+            printf '%s\n' "$MANIFEST_KEY" > "$signing_key"
+          else
+            openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$signing_key"
+          fi
+          openssl pkey -in "$signing_key" -pubout -outform DER | base64 -w 0 > bundle/release-key.pub
+          public_key_length=$(wc -c < bundle/release-key.pub)
+          [[ "$public_key_length" == 124 ]] || { echo "::error::Expected a P-256 manifest signing key"; exit 1; }
+          node -e 'console.log("VYRCORD_SEQUENCE=" + process.argv[1].split(".").reduce((a,b)=>a*1000+Number(b),0))' "$VYRCORD_VERSION" >> "$GITHUB_ENV"
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
@@ -57,6 +93,7 @@ jobs:
             exit 1
           fi
           cp dist/endcord.min.js ../android/loader/app/src/main/assets/revenge.bundle
+          if [[ "${{ inputs.publish || false }}" == true ]]; then node scripts/hermes.mjs; fi
       - name: Build and embed native loader
         working-directory: android/loader
         run: |
@@ -68,7 +105,8 @@ jobs:
           -keep class io.github.revenge.** { *; }
           -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
           RULES
-          bash gradlew --no-daemon :app:assembleRelease
+          bash gradlew --no-daemon :app:testDebugUnitTest
+          bash gradlew --no-daemon :app:assembleRelease -Pvyrcord.bundleSequence="$VYRCORD_SEQUENCE"
           mkdir -p ../installer/app/src/main/assets
           cp app/build/outputs/apk/release/*.apk ../installer/app/src/main/assets/vyrcord-loader.apk
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
@@ -111,6 +149,33 @@ jobs:
             fi
           done
           sha256sum "$apk" > "$apk.sha256"
+          cp "$apk" "$RUNNER_TEMP/Vyrcord-Installer.apk"
+          cp "$RUNNER_TEMP/check-loader.apk" "$RUNNER_TEMP/vyrcord-loader.apk"
+      - name: Sign update manifest and reject tampered metadata
+        run: |
+          dist="$RUNNER_TEMP/update-verification"
+          mkdir "$dist"
+          cp bundle/dist/endcord.min.js "$dist/vyrcord.min.js"
+          cp "$RUNNER_TEMP"/{Vyrcord-Installer.apk,vyrcord-loader.apk} "$dist/"
+          export VYRCORD_RELEASE_KEY_FILE="$RUNNER_TEMP/vyrcord-manifest.pem"
+          VYRCORD_RELEASE_SEQUENCE="$VYRCORD_SEQUENCE" node bundle/scripts/sign-release.mjs "$dist"
+          openssl pkey -in "$VYRCORD_RELEASE_KEY_FILE" -pubout -out "$dist/public.pem"
+          openssl dgst -sha256 -verify "$dist/public.pem" -signature "$dist/vyrcord-release.sig" "$dist/vyrcord-release.json"
+          cp "$dist/vyrcord-release.json" "$dist/tampered.json"
+          printf ' ' >> "$dist/tampered.json"
+          if openssl dgst -sha256 -verify "$dist/public.pem" -signature "$dist/vyrcord-release.sig" "$dist/tampered.json"; then
+            echo "::error::Tampered manifest passed verification"
+            exit 1
+          fi
+      - name: Publish confirmed Android release
+        if: inputs.publish == true
+        env:
+          VYRCORD_RELEASE_KEY: ${{ secrets.ANDROID_MANIFEST_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash android/release/publish.sh
+      - name: Clean manifest key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/vyrcord-manifest.pem"
       - uses: actions/upload-artifact@v4
         with:
           name: Vyrcord-Android-${{ env.VYRCORD_VERSION }}
