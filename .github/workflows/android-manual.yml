@@ -23,7 +23,7 @@ concurrency:
 jobs:
   apk:
     runs-on: ubuntu-latest
-    environment: android-release
+    environment: ${{ inputs.publish && 'android-release' || 'android-preview' }}
     permissions:
       contents: write
     steps:
@@ -88,7 +88,7 @@ jobs:
           fi
           node node_modules/typescript/bin/tsc --noEmit -p .
           node scripts/test.mjs
-          if grep -aqiE 'messageLoggerEnhanced|endcord\.(message-logger|event-logs|voice-channel-log|keyword-notify|anti-delete-message)|MessageLoggerIDB' dist/endcord.min.js; then
+          if grep -aqiE 'messageLoggerEnhanced|(endcord|vyrcord)\.(message-logger|event-logs|voice-channel-log|keyword-notify|anti-delete-message)|MessageLoggerIDB' dist/endcord.min.js; then
             echo "::error::A message logger is present in the bundle"
             exit 1
           fi
