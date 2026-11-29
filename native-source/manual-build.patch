@@ -249,6 +249,236 @@ index 0000000..6e54d00
 +        check(workingCopy.length() > 0) { "The embedded Vyrcord module is empty" }
 +    }
 +}
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
+index a133515..a314ba4 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
+@@ -10,6 +10,7 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
+ import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+ import org.koin.core.component.KoinComponent
+ import org.koin.core.component.inject
++import java.io.ByteArrayOutputStream
+ import java.io.File
+ import java.math.BigInteger
+ import java.security.KeyPairGenerator
+@@ -60,19 +61,24 @@ object Signer : KoinComponent {
+     /** Writes a new key to [out] whole or not at all: written next to it, synced, then renamed into place */
+     private fun newKeystore(out: File) {
+         val key = createKey()
+-        val temp = File(out.path + ".tmp")
++        val encoded = ByteArrayOutputStream()
+ 
+         with(KeyStore.getInstance(KeyStore.getDefaultType())) {
+             load(null, password)
+             setKeyEntry("alias", key.privateKey, password, arrayOf<Certificate>(key.publicKey))
++            // Some Android providers close the supplied stream when storing a key.
++            store(encoded, password)
++        }
++
++        val temp = File.createTempFile("ks-", ".tmp", out.parentFile)
++        try {
+             temp.outputStream().use { stream ->
+-                store(stream, password)
++                encoded.writeTo(stream)
+                 stream.fd.sync()
+             }
+-        }
+-        if (!temp.renameTo(out)) {
++            check(temp.renameTo(out)) { "Unable to save the signing key" }
++        } finally {
+             temp.delete()
+-            error("Unable to save the signing key")
+         }
+     }
+ 
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt
+index e8e3b61..d3c7920 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt
+@@ -15,7 +15,6 @@ import androidx.compose.foundation.shape.CircleShape
+ import androidx.compose.foundation.verticalScroll
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.filled.ArrowBack
+-import androidx.compose.material3.Divider
+ import androidx.compose.material3.ElevatedCard
+ import androidx.compose.material3.ExperimentalMaterial3Api
+ import androidx.compose.material3.Icon
+@@ -38,7 +37,6 @@ import androidx.compose.ui.draw.clip
+ import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.input.nestedscroll.nestedScroll
+ import androidx.compose.ui.platform.LocalContext
+-import androidx.compose.ui.platform.LocalUriHandler
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.unit.dp
+ import cafe.adriel.voyager.core.screen.Screen
+@@ -50,7 +48,6 @@ import app.revenge.manager.domain.manager.PreferenceManager
+ import app.revenge.manager.ui.screen.libraries.LibrariesScreen
+ import app.revenge.manager.ui.widgets.about.LinkItem
+ import app.revenge.manager.ui.widgets.about.ListItem
+-import app.revenge.manager.ui.widgets.about.UserEntry
+ import app.revenge.manager.utils.*
+ import org.koin.androidx.compose.get
+ import app.revenge.manager.ui.components.readableWidth
+@@ -60,7 +57,6 @@ class AboutScreen : Screen {
+     @Composable
+     @OptIn(ExperimentalMaterial3Api::class)
+     override fun Content() {
+-        val uriHandler = LocalUriHandler.current
+         val prefs: PreferenceManager = get()
+         val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+         val ctx = LocalContext.current
+@@ -143,122 +139,21 @@ class AboutScreen : Screen {
+                     }
+                 }
+ 
+-//                Row(
+-//                    verticalAlignment = Alignment.CenterVertically,
+-//                    horizontalArrangement = Arrangement.SpaceEvenly,
+-//                    modifier = Modifier
+-//                        .fillMaxWidth()
+-//                        .padding(top = 16.dp, bottom = 20.dp)
+-//                ) {
+-//                    UserEntry("oSumAtrIX", "Developer", "osumatrix", isLarge = true)
+-//                    UserEntry("Palm", "Lead developer", "palmdevs", isLarge = true)
+-//                }
+-
+-                Text(
+-                    text = stringResource(R.string.label_team),
+-                    style = MaterialTheme.typography.labelLarge,
+-                    modifier = Modifier.padding(16.dp),
+-                    color = MaterialTheme.colorScheme.primary
+-                )
+-                Box(
+-                    modifier = Modifier.padding(horizontal = 16.dp)
+-                ) {
+-                    ElevatedCard {
+-                        Constants.TEAM_MEMBERS.forEachIndexed { i, member ->
+-                            ListItem(
+-                                text = member.name,
+-                                subtext = member.role,
+-                                imageUrl = "https://github.com/${member.username}.png",
+-                                onClick = {
+-                                    uriHandler.openUri("https://github.com/${member.username}")
+-                                }
+-                            )
+-                            if (i != Constants.TEAM_MEMBERS.lastIndex) {
+-                                Divider(
+-                                    thickness = 0.5.dp,
+-                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
+-                                    modifier = Modifier.padding(horizontal = 16.dp)
+-                                )
+-                            }
+-                        }
+-                    }
+-                }
+-
+-                Text(
+-                    text = stringResource(R.string.label_special_thanks),
+-                    style = MaterialTheme.typography.labelLarge,
+-                    modifier = Modifier.padding(16.dp),
+-                    color = MaterialTheme.colorScheme.primary
+-                )
+-                Box(
+-                    modifier = Modifier.padding(horizontal = 16.dp)
++                ElevatedCard(
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                 ) {
+-                    ElevatedCard {
+-                        Constants.REVENGE_TEAM.forEach { member ->
+-                            ListItem(
+-                                text = member.name,
+-                                subtext = member.role,
+-                                imageUrl = "https://github.com/${member.username}.png",
+-                                onClick = {
+-                                    uriHandler.openUri("https://github.com/${member.username}")
+-                                }
+-                            )
+-                        }
+-                        ListItem(
+-                            text = "Pylix",
+-                            subtext = "Past developer of Bunny",
+-                            imageUrl = "https://github.com/pylixonly.png",
+-                            onClick = {
+-                                uriHandler.openUri("https://github.com/pylixonly")
+-                            }
++                    Column(modifier = Modifier.padding(18.dp)) {
++                        Text(
++                            text = stringResource(R.string.label_team),
++                            color = MaterialTheme.colorScheme.primary,
++                            style = MaterialTheme.typography.labelMedium
+                         )
+-                        ListItem(
+-                            text = "Fiery",
+-                            subtext = "Past developer of the iOS tweak",
+-                            imageUrl = "https://github.com/FieryFlames.png",
+-                            onClick = {
+-                                uriHandler.openUri("https://github.com/FieryFlames")
+-                            }
+-                        )
+-                        ListItem(
+-                            text = "Maisy",
+-                            subtext = "Past developer of Vendetta",
+-                            imageUrl = "https://github.com/maisymoe.png",
+-                            onClick = {
+-                                uriHandler.openUri("https://github.com/maisymoe")
+-                            }
+-                        )
+-                        ListItem(
+-                            text = "Wing",
+-                            subtext = "Past developer of Manager",
+-                            imageUrl = "https://github.com/wingio.png",
+-                            onClick = {
+-                                uriHandler.openUri("https://github.com/wingio")
+-                            }
+-                        )
+-                        ListItem(
+-                            text = "Kasi",
+-                            subtext = "Past developer of the Xposed Module",
+-                            imageUrl = "https://github.com/redstonekasi.png",
+-                            onClick = {
+-                                uriHandler.openUri("https://github.com/redstonekasi")
+-                            }
+-                        )
+-                        ListItem(
+-                            text = "rushii",
+-                            subtext = "Developer of the installer, zip library, and a portions of patching",
+-                            imageUrl = "https://github.com/rushiiMachine.png",
+-                            onClick = {
+-                                uriHandler.openUri("https://github.com/rushiiMachine")
+-                            }
+-                        )
+-                        ListItem(
+-                            text = "Xinto",
+-                            subtext = "Developer of the preference manager",
+-                            imageUrl = "https://github.com/X1nto.png",
+-                            onClick = {
+-                                uriHandler.openUri("https://github.com/X1nto")
+-                            }
++                        Text(
++                            text = "vyr",
++                            modifier = Modifier.padding(top = 4.dp),
++                            style = MaterialTheme.typography.headlineSmall
+                         )
+                     }
+                 }
+@@ -269,15 +164,6 @@ class AboutScreen : Screen {
+                     ElevatedCard {
+                         val navigator = LocalNavigator.currentOrThrow
+ 
+-                        // ListItem(
+-                        //     text = stringResource(R.string.label_translate),
+-                        //     onClick = { uriHandler.openUri("https://crowdin.com/project/vendetta-manager") }
+-                        // )
+-//                        Divider(
+-//                            thickness = 0.5.dp,
+-//                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
+-//                            modifier = Modifier.padding(horizontal = 16.dp)
+-//                        )
+                         ListItem(
+                             text = stringResource(R.string.title_os_libraries),
+                             onClick = { navigator.push(LibrariesScreen()) }
 diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/settings/AdvancedSettings.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/screen/settings/AdvancedSettings.kt
 index b407535..6943919 100644
 --- a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/settings/AdvancedSettings.kt
@@ -372,6 +602,40 @@ index c0b98fc..0f42979 100644
  }
  
  /**
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt b/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt
+index ce5a2ea..e4d4db3 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt
+@@ -4,18 +4,6 @@ import app.revenge.manager.BuildConfig
+ import app.revenge.manager.domain.manager.PreferenceManager
+ 
+ object Constants {
+-    val TEAM_MEMBERS = listOf(
+-        TeamMember("rootpoi", "Endcord", "rootpoii"),
+-    )
+-
+-    /** The Revenge team, whose bundle, loader and manager Endcord for Android is built on. */
+-    val REVENGE_TEAM = listOf(
+-        TeamMember("Palm", "Lead developer of Revenge", "palmdevs"),
+-        TeamMember("oSumAtrIX", "Developer of Revenge", "osumatrix"),
+-        TeamMember("Nexpid", "Developer of Revenge", "nexpid"),
+-    )
+-
+-
+     val DUMMY_VERSION = DiscordVersion(1, 0, DiscordVersion.Type.STABLE)
+ }
+ 
+@@ -38,9 +26,3 @@ object Intents {
+ object Channels {
+     const val UPDATE = "${BuildConfig.APPLICATION_ID}.notifications.UPDATE"
+ }
+-
+-data class TeamMember(
+-    val name: String,
+-    val role: String,
+-    val username: String = name
+-)
+\ No newline at end of file
 diff --git a/android/installer/app/src/main/res/values/strings.xml b/android/installer/app/src/main/res/values/strings.xml
 index 352c4e4..5e51c15 100644
 --- a/android/installer/app/src/main/res/values/strings.xml
@@ -1004,266 +1268,3 @@ index 0000000..946cbf5
 +        }));
 +    },
 +});
-diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
-index a133515..a314ba4 100644
---- a/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
-+++ b/android/installer/app/src/main/java/app/revenge/manager/installer/util/Signer.kt
-@@ -10,6 +10,7 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
- import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
- import org.koin.core.component.KoinComponent
- import org.koin.core.component.inject
-+import java.io.ByteArrayOutputStream
- import java.io.File
- import java.math.BigInteger
- import java.security.KeyPairGenerator
-@@ -60,19 +61,24 @@ object Signer : KoinComponent {
-     /** Writes a new key to [out] whole or not at all: written next to it, synced, then renamed into place */
-     private fun newKeystore(out: File) {
-         val key = createKey()
--        val temp = File(out.path + ".tmp")
-+        val encoded = ByteArrayOutputStream()
- 
-         with(KeyStore.getInstance(KeyStore.getDefaultType())) {
-             load(null, password)
-             setKeyEntry("alias", key.privateKey, password, arrayOf<Certificate>(key.publicKey))
-+            // Some Android providers close the supplied stream when storing a key.
-+            store(encoded, password)
-+        }
-+
-+        val temp = File.createTempFile("ks-", ".tmp", out.parentFile)
-+        try {
-             temp.outputStream().use { stream ->
--                store(stream, password)
-+                encoded.writeTo(stream)
-                 stream.fd.sync()
-             }
--        }
--        if (!temp.renameTo(out)) {
-+            check(temp.renameTo(out)) { "Unable to save the signing key" }
-+        } finally {
-             temp.delete()
--            error("Unable to save the signing key")
-         }
-     }
-diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt
-index e8e3b61..d3c7920 100644
---- a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt
-+++ b/android/installer/app/src/main/java/app/revenge/manager/ui/screen/about/AboutScreen.kt
-@@ -15,7 +15,6 @@ import androidx.compose.foundation.shape.CircleShape
- import androidx.compose.foundation.verticalScroll
- import androidx.compose.material.icons.Icons
- import androidx.compose.material.icons.filled.ArrowBack
--import androidx.compose.material3.Divider
- import androidx.compose.material3.ElevatedCard
- import androidx.compose.material3.ExperimentalMaterial3Api
- import androidx.compose.material3.Icon
-@@ -38,7 +37,6 @@ import androidx.compose.ui.draw.clip
- import androidx.compose.ui.graphics.asImageBitmap
- import androidx.compose.ui.input.nestedscroll.nestedScroll
- import androidx.compose.ui.platform.LocalContext
--import androidx.compose.ui.platform.LocalUriHandler
- import androidx.compose.ui.res.stringResource
- import androidx.compose.ui.unit.dp
- import cafe.adriel.voyager.core.screen.Screen
-@@ -50,7 +48,6 @@ import app.revenge.manager.domain.manager.PreferenceManager
- import app.revenge.manager.ui.screen.libraries.LibrariesScreen
- import app.revenge.manager.ui.widgets.about.LinkItem
- import app.revenge.manager.ui.widgets.about.ListItem
--import app.revenge.manager.ui.widgets.about.UserEntry
- import app.revenge.manager.utils.*
- import org.koin.androidx.compose.get
- import app.revenge.manager.ui.components.readableWidth
-@@ -60,7 +57,6 @@ class AboutScreen : Screen {
-     @Composable
-     @OptIn(ExperimentalMaterial3Api::class)
-     override fun Content() {
--        val uriHandler = LocalUriHandler.current
-         val prefs: PreferenceManager = get()
-         val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
-         val ctx = LocalContext.current
-@@ -143,122 +139,21 @@ class AboutScreen : Screen {
-                     }
-                 }
- 
--//                Row(
--//                    verticalAlignment = Alignment.CenterVertically,
--//                    horizontalArrangement = Arrangement.SpaceEvenly,
--//                    modifier = Modifier
--//                        .fillMaxWidth()
--//                        .padding(top = 16.dp, bottom = 20.dp)
--//                ) {
--//                    UserEntry("oSumAtrIX", "Developer", "osumatrix", isLarge = true)
--//                    UserEntry("Palm", "Lead developer", "palmdevs", isLarge = true)
--//                }
--
--                Text(
--                    text = stringResource(R.string.label_team),
--                    style = MaterialTheme.typography.labelLarge,
--                    modifier = Modifier.padding(16.dp),
--                    color = MaterialTheme.colorScheme.primary
--                )
--                Box(
--                    modifier = Modifier.padding(horizontal = 16.dp)
--                ) {
--                    ElevatedCard {
--                        Constants.TEAM_MEMBERS.forEachIndexed { i, member ->
--                            ListItem(
--                                text = member.name,
--                                subtext = member.role,
--                                imageUrl = "https://github.com/${member.username}.png",
--                                onClick = {
--                                    uriHandler.openUri("https://github.com/${member.username}")
--                                }
--                            )
--                            if (i != Constants.TEAM_MEMBERS.lastIndex) {
--                                Divider(
--                                    thickness = 0.5.dp,
--                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
--                                    modifier = Modifier.padding(horizontal = 16.dp)
--                                )
--                            }
--                        }
--                    }
--                }
--
--                Text(
--                    text = stringResource(R.string.label_special_thanks),
--                    style = MaterialTheme.typography.labelLarge,
--                    modifier = Modifier.padding(16.dp),
--                    color = MaterialTheme.colorScheme.primary
--                )
--                Box(
--                    modifier = Modifier.padding(horizontal = 16.dp)
-+                ElevatedCard(
-+                    modifier = Modifier
-+                        .fillMaxWidth()
-+                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                 ) {
--                    ElevatedCard {
--                        Constants.REVENGE_TEAM.forEach { member ->
--                            ListItem(
--                                text = member.name,
--                                subtext = member.role,
--                                imageUrl = "https://github.com/${member.username}.png",
--                                onClick = {
--                                    uriHandler.openUri("https://github.com/${member.username}")
--                                }
--                            )
--                        }
--                        ListItem(
--                            text = "Pylix",
--                            subtext = "Past developer of Bunny",
--                            imageUrl = "https://github.com/pylixonly.png",
--                            onClick = {
--                                uriHandler.openUri("https://github.com/pylixonly")
--                            }
-+                    Column(modifier = Modifier.padding(18.dp)) {
-+                        Text(
-+                            text = stringResource(R.string.label_team),
-+                            color = MaterialTheme.colorScheme.primary,
-+                            style = MaterialTheme.typography.labelMedium
-                         )
--                        ListItem(
--                            text = "Fiery",
--                            subtext = "Past developer of the iOS tweak",
--                            imageUrl = "https://github.com/FieryFlames.png",
--                            onClick = {
--                                uriHandler.openUri("https://github.com/FieryFlames")
--                            }
--                        )
--                        ListItem(
--                            text = "Maisy",
--                            subtext = "Past developer of Vendetta",
--                            imageUrl = "https://github.com/maisymoe.png",
--                            onClick = {
--                                uriHandler.openUri("https://github.com/maisymoe")
--                            }
--                        )
--                        ListItem(
--                            text = "Wing",
--                            subtext = "Past developer of Manager",
--                            imageUrl = "https://github.com/wingio.png",
--                            onClick = {
--                                uriHandler.openUri("https://github.com/wingio")
--                            }
--                        )
--                        ListItem(
--                            text = "Kasi",
--                            subtext = "Past developer of the Xposed Module",
--                            imageUrl = "https://github.com/redstonekasi.png",
--                            onClick = {
--                                uriHandler.openUri("https://github.com/redstonekasi")
--                            }
--                        )
--                        ListItem(
--                            text = "rushii",
--                            subtext = "Developer of the installer, zip library, and a portions of patching",
--                            imageUrl = "https://github.com/rushiiMachine.png",
--                            onClick = {
--                                uriHandler.openUri("https://github.com/rushiiMachine")
--                            }
--                        )
--                        ListItem(
--                            text = "Xinto",
--                            subtext = "Developer of the preference manager",
--                            imageUrl = "https://github.com/X1nto.png",
--                            onClick = {
--                                uriHandler.openUri("https://github.com/X1nto")
--                            }
-+                        Text(
-+                            text = "vyr",
-+                            modifier = Modifier.padding(top = 4.dp),
-+                            style = MaterialTheme.typography.headlineSmall
-                         )
-                     }
-                 }
-@@ -269,15 +164,6 @@ class AboutScreen : Screen {
-                     ElevatedCard {
-                         val navigator = LocalNavigator.currentOrThrow
- 
--                        // ListItem(
--                        //     text = stringResource(R.string.label_translate),
--                        //     onClick = { uriHandler.openUri("https://crowdin.com/project/vendetta-manager") }
--                        // )
--//                        Divider(
--//                            thickness = 0.5.dp,
--//                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
--//                            modifier = Modifier.padding(horizontal = 16.dp)
--//                        )
-                         ListItem(
-                             text = stringResource(R.string.title_os_libraries),
-                             onClick = { navigator.push(LibrariesScreen()) }
-diff --git a/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt b/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt
-index ce5a2ea..e4d4db3 100644
---- a/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt
-+++ b/android/installer/app/src/main/java/app/revenge/manager/utils/Constants.kt
-@@ -4,18 +4,6 @@ import app.revenge.manager.BuildConfig
- import app.revenge.manager.domain.manager.PreferenceManager
- 
- object Constants {
--    val TEAM_MEMBERS = listOf(
--        TeamMember("rootpoi", "Endcord", "rootpoii"),
--    )
--
--    /** The Revenge team, whose bundle, loader and manager Endcord for Android is built on. */
--    val REVENGE_TEAM = listOf(
--        TeamMember("Palm", "Lead developer of Revenge", "palmdevs"),
--        TeamMember("oSumAtrIX", "Developer of Revenge", "osumatrix"),
--        TeamMember("Nexpid", "Developer of Revenge", "nexpid"),
--    )
--
--
-     val DUMMY_VERSION = DiscordVersion(1, 0, DiscordVersion.Type.STABLE)
- }
- 
-@@ -38,9 +26,3 @@ object Intents {
- object Channels {
-     const val UPDATE = "${BuildConfig.APPLICATION_ID}.notifications.UPDATE"
- }
--
--data class TeamMember(
--    val name: String,
--    val role: String,
--    val username: String = name
--)
-\ No newline at end of file
