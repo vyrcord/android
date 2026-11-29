@@ -33,3 +33,26 @@ theme_index.write_text(theme_index.read_text().replace("endcord-wallpaper.png", 
 
 loader = Path("android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt")
 loader.write_text(loader.read_text().replace('"EndcordXposed', '"VyrcordXposed'))
+
+custom_url_test = Path("android/loader/app/src/test/kotlin/io/github/revenge/xposed/tweaks/CustomBundleUrlTest.kt")
+test_source = custom_url_test.read_text()
+start = test_source.index("    @Test\n    fun `a custom link waits,")
+end = test_source.index("    @Test", start + 10)
+test_source = test_source[:start] + """    @Test
+    fun `release initialization ignores a configured custom link and rejects an unsigned bundle`() {
+        setCustomUrl()
+        RevengeUpdater.init(dataDir.path, debuggable = false)
+        assertFalse(RevengeUpdater.customUrlWaiting())
+
+        bundle.writeText("unsigned")
+        etag.writeText(BuildConfig.BUNDLE_URL)
+        assertFalse(RevengeUpdater.hasUsableBundle())
+    }
+
+""" + test_source[end:]
+test_source = test_source.replace('fun `while a custom link waits, a bundle saved from it doesn\'t run`',
+    'fun `a signed release build refuses a bundle saved from a custom link`')
+test_source = test_source.replace(
+    "// One whose source isn't known (an older loader's, or after a rollback) still runs as before\n        etag.delete()\n        assertTrue(RevengeUpdater.hasUsableBundle())",
+    "// A missing source does not turn an unsigned bundle into a trusted release.\n        etag.delete()\n        assertFalse(RevengeUpdater.hasUsableBundle())")
+custom_url_test.write_text(test_source)
