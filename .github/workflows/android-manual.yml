@@ -1,0 +1,110 @@
+name: Vyrcord Android manual APK
+on:
+  push:
+    branches: ['android-manual/v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Android version (for example 0.2.4)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    environment: android-release
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Restore native source and apply manual-build changes
+        run: |
+          bash native-source/restore.sh
+          git apply --check native-source/manual-build.patch
+          git apply native-source/manual-build.patch
+      - name: Set Android version
+        env:
+          REQUESTED: ${{ inputs.version || github.ref_name }}
+        run: |
+          version="${REQUESTED#android-manual/v}"
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]
+          echo "VYRCORD_VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.3.11'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          packages: 'platform-tools platforms;android-34 platforms;android-37.0 build-tools;34.0.0 build-tools;37.0.0'
+      - name: Build embedded bundle
+        working-directory: bundle
+        run: |
+          bun install --frozen-lockfile
+          bun run build --release-branch next --build-minify
+          test -s dist/endcord.min.js
+          if grep -aqi 'webview' dist/endcord.min.js; then
+            echo "::error::The Android bundle contains WebView code"
+            exit 1
+          fi
+          node node_modules/typescript/bin/tsc --noEmit -p .
+          node scripts/test.mjs
+          if grep -aqiE 'messageLoggerEnhanced|endcord\.(message-logger|event-logs|voice-channel-log|keyword-notify|anti-delete-message)|MessageLoggerIDB' dist/endcord.min.js; then
+            echo "::error::A message logger is present in the bundle"
+            exit 1
+          fi
+          cp dist/endcord.min.js ../android/loader/app/src/main/assets/revenge.bundle
+      - name: Build and embed native loader
+        working-directory: android/loader
+        run: |
+          bash gradlew --no-daemon :app:assembleDebug
+          mkdir -p ../installer/app/src/main/assets
+          cp app/build/outputs/apk/debug/*.apk ../installer/app/src/main/assets/vyrcord-loader.apk
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build and verify installer APK
+        working-directory: android/installer
+        env:
+          INSTALLER_KEYSTORE: ${{ secrets.ANDROID_INSTALLER_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_INSTALLER_KEYSTORE_PASSWORD }}
+          KEYSTORE_ENTRY_ALIAS: ${{ secrets.ANDROID_INSTALLER_KEY_ALIAS }}
+          KEYSTORE_ENTRY_PASSWORD: ${{ secrets.ANDROID_INSTALLER_KEY_PASSWORD || secrets.ANDROID_INSTALLER_KEYSTORE_PASSWORD }}
+        run: |
+          sed -i -E "s/^version = .*/version = $VYRCORD_VERSION/" gradle.properties
+          umask 077
+          mkdir -p "$RUNNER_TEMP/vyrcord-apk"
+          trap 'rm -f app/keystore.jks' EXIT
+          if [[ -n "$INSTALLER_KEYSTORE" && -n "$KEYSTORE_PASSWORD" && -n "$KEYSTORE_ENTRY_ALIAS" ]]; then
+            printf '%s' "$INSTALLER_KEYSTORE" | base64 -d > app/keystore.jks
+            bash gradlew --no-daemon :app:assembleRelease
+            apk="Vyrcord-Android-$VYRCORD_VERSION.apk"
+            cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/vyrcord-apk/$apk"
+          else
+            echo "::warning::The Android keystore is incomplete. Building a test APK."
+            bash gradlew --no-daemon :app:assembleDebug
+            apk="Vyrcord-Android-$VYRCORD_VERSION-TEST.apk"
+            cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/vyrcord-apk/$apk"
+          fi
+          cd "$RUNNER_TEMP/vyrcord-apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify "$apk"
+          unzip -p "$apk" assets/vyrcord-loader.apk > "$RUNNER_TEMP/check-loader.apk"
+          unzip -p "$RUNNER_TEMP/check-loader.apk" assets/revenge.bundle > "$RUNNER_TEMP/check-bundle.js"
+          test -s "$RUNNER_TEMP/check-bundle.js"
+          for package in "$apk" "$RUNNER_TEMP/check-loader.apk"; do
+            unzip -p "$package" 'classes*.dex' > "$RUNNER_TEMP/check-native.dex"
+            if grep -aqiE 'Landroid/webkit/WebView;|Lcom/reactnativecommunity/webview/' "$RUNNER_TEMP/check-native.dex"; then
+              echo "::error::The Vyrcord APK contains a WebView class reference"
+              exit 1
+            fi
+          done
+          sha256sum "$apk" > "$apk.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vyrcord-Android-${{ env.VYRCORD_VERSION }}
+          path: ${{ runner.temp }}/vyrcord-apk/
+          if-no-files-found: error

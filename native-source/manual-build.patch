@@ -1,0 +1,1006 @@
+diff --git a/android/README.md b/android/README.md
+index fe19a63..3ba6212 100644
+--- a/android/README.md
++++ b/android/README.md
+@@ -1,45 +1,7 @@
+-# Vyrcord Android 0.2.0
++# Vyrcord Android manual builds
+ 
+-Vyrcord for the native Discord Android app. The installer verifies the Discord APK's original signature, then builds and installs a separate Vyrcord package with the native loader. The loader runs the Vyrcord bundle in Discord's React Native runtime. A separately installed Discord can remain on the device.
++Vyrcord runs inside the native Android Discord client. The installer bundles the Vyrcord module and its script. Install the new installer APK for each release, then run the installer again to apply that version to Discord. The installer can use a compatible Discord APK already on your device. If it needs to download Discord itself, internet access is required.
+ 
+-## Features
++The installer and embedded module do not check for Vyrcord updates. GitHub Actions can build an APK for manual distribution without a manifest signing PEM.
+ 
+-- Themes and bundled plugins in Discord Settings.
+-- Custom Profiles on the same Discord server and channel as Vyrcord Windows, using the existing shared-profile protocol.
+-- Owner, Contributor, Tester and Booster badges on profiles and markers next to names in chat from Vyrcord server roles. The Control Center can disable the badges or the Booster badge independently.
+-- Dragon greeting on entry to the Vyrcord server and every minute while the app is active there.
+-- Automatic signed bundle checks on launch. The installer also offers signed installer APK updates and can reinstall the patched app with a newer loader.
+-
+-Windows-only Electron features and full Windows plugin parity are pending. A device smoke test is needed for login, appearance, profiles, roles and both update paths.
+-
+-## Security and upstream
+-
+-The Android source is based on Endcord Mobile next commit `d95c4e8cda229deb5a401dc8a5c079a8c79ce09a`. See [upstream components and licenses](../ANDROID-UPSTREAM.md). The original Windows project follows its own release process.
+-
+-MessageLogger, MessageLoggerEnhanced, EventLogs, VoiceChannelLog, KeywordNotify and AntiDeleteMessage were removed. The app enables signed bundled plugins and disables execution of externally installed JavaScript plugins. The production loader does not enable a custom bundle source. The installer accepts the loader only from a signed release, and verifies the APK signature when it updates itself. Standard crash and installation error reporting remains available locally.
+-
+-The four prebuilt LSPatch native libraries and the shared patcher class files were byte-matched against the upstream JingMatrix LSPatch canary-492 distribution. This is a provenance check and does not substitute for a runtime audit.
+-
+-## GitHub releases
+-
+-The release workflow is [android-release.yml](../.github/workflows/android-release.yml). It builds the loader and installer, compiles the Discord bundle for Hermes, signs the payload manifest and publishes all assets under `android-installer-v<version>`. The `android-builds` branch carries the small channel manifest, signature, and build metadata. The signed manifest points to checksummed assets under the exact release tag. The loader rejects stale and unsigned bundles. Android prompts the user before an installer APK update is applied.
+-
+-Configure these secrets in the [vyrcord/android](https://github.com/vyrcord/android) repository’s `android-release` environment before the first release:
+-
+-- `ANDROID_MANIFEST_PRIVATE_KEY`. PEM ECDSA P-256 key matching [bundle/release-key.pub](../bundle/release-key.pub). The repository currently pins the public key from Windows v1.0.4. If using a separate Android manifest key, replace that public key before shipping the first installer and loader.
+-- `ANDROID_INSTALLER_KEYSTORE_BASE64`, `ANDROID_INSTALLER_KEYSTORE_PASSWORD`, `ANDROID_INSTALLER_KEY_ALIAS`, and `ANDROID_INSTALLER_KEY_PASSWORD`. Use one permanent Android keystore for the installer update chain.
+-
+-With those secrets configured, push the native source branch and push an `android-installer-v0.2.0` tag pointing to the release commit. Push a higher version tag for the next release. Verify on a test phone by installing the first installer, building the mod, then launching Vyrcord after the next release to verify the in-app bundle version changes. Open the installer again to test the APK update prompt.
+-
+-## Local build
+-
+-Use Bun 1.3.11 and Node, Android SDK platforms 34 and 37, JDK 25 for the loader, and JDK 17 for the installer.
+-
+-```sh
+-(cd bundle && bun install --frozen-lockfile && bun run build --release-branch next --build-minify)
+-(cd bundle && node scripts/hermes.mjs)
+-(cd android/loader && bash gradlew :app:testDebugUnitTest :app:assembleRelease)
+-(cd android/installer && bash gradlew :app:assembleDebug)
+-```
+-
+-The debug installer defaults to the production channel. For a local integration test, serve a manifest and artifacts signed with a test key and point both builds to that server using the Gradle properties documented in their build scripts.
++Production builds use the repository's Android keystore. If the keystore settings are incomplete, the workflow builds an APK with a temporary debug key and marks the artifact for testing. Such builds use a temporary signing key and cannot upgrade a production installation.
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/ManagerApplication.kt b/android/installer/app/src/main/java/app/revenge/manager/ManagerApplication.kt
+index d824592..2a27f0c 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/ManagerApplication.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/ManagerApplication.kt
+@@ -4,17 +4,11 @@ import android.app.Application
+ import android.app.NotificationChannel
+ import android.app.NotificationManager
+ import android.content.Context
+-import androidx.work.ExistingPeriodicWorkPolicy
+-import androidx.work.PeriodicWorkRequestBuilder
+ import androidx.work.WorkManager
+ import app.revenge.manager.di.httpModule
+ import app.revenge.manager.di.managerModule
+ import app.revenge.manager.di.repositoryModule
+ import app.revenge.manager.di.viewModelModule
+-import app.revenge.manager.domain.manager.PreferenceManager
+-import app.revenge.manager.domain.manager.UpdateCheckerDuration
+-import app.revenge.manager.updatechecker.worker.UpdateWorker
+-import org.koin.android.ext.android.get
+ import org.koin.android.ext.koin.androidContext
+ import org.koin.core.context.startKoin
+ 
+@@ -34,16 +28,7 @@ class ManagerApplication : Application() {
+             )
+         }
+ 
+-        val prefs: PreferenceManager = get()
+-
+-        if (prefs.updateDuration != UpdateCheckerDuration.DISABLED) {
+-            val duration = prefs.updateDuration
+-            WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
+-                "app.revenge.manager.UPDATE_CHECK",
+-                ExistingPeriodicWorkPolicy.KEEP,
+-                PeriodicWorkRequestBuilder<UpdateWorker>(duration.time, duration.unit).build()
+-            )
+-        }
++        WorkManager.getInstance(applicationContext).cancelUniqueWork("app.revenge.manager.UPDATE_CHECK")
+     }
+ 
+     private fun initNotificationChannels() {
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/step/StepRunner.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/step/StepRunner.kt
+index 0495e7e..b40645c 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/installer/step/StepRunner.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/installer/step/StepRunner.kt
+@@ -13,7 +13,7 @@ import app.revenge.manager.installer.step.download.DownloadBaseStep
+ import app.revenge.manager.installer.step.download.DownloadLangStep
+ import app.revenge.manager.installer.step.download.DownloadLibsStep
+ import app.revenge.manager.installer.step.download.DownloadResourcesStep
+-import app.revenge.manager.installer.step.download.DownloadModStep
++import app.revenge.manager.installer.step.patching.CopyEmbeddedModuleStep
+ import app.revenge.manager.installer.step.installing.InstallStep
+ import app.revenge.manager.installer.step.patching.AddModStep
+ import app.revenge.manager.installer.step.patching.PatchManifestsStep
+@@ -123,12 +123,12 @@ class StepRunner(
+             add(DownloadLangStep(discordCacheDir, patchedDir, discordVersion.toVersionCode()))
+             add(DownloadResourcesStep(discordCacheDir, patchedDir, discordVersion.toVersionCode()))
+         }
+-        add(DownloadModStep(patchedDir))
+ 
+         // Patching
+         if (preferenceManager.patchIcon) add(ReplaceIconStep())
+         add(PatchManifestsStep())
+         add(PresignApksStep(signedDir))
++        add(CopyEmbeddedModuleStep(patchedDir))
+         add(AddModStep(signedDir, lspatchedDir))
+ 
+         // Installing
+@@ -210,7 +210,6 @@ class StepRunner(
+             }
+ 
+             // Which loader Endcord now has: the home screen and the update checker tell when a newer one is published
+-            preferenceManager.installedLoaderSha256 = runCatching { getCompletedStep<DownloadModStep>().signedLoaderSha256 }.getOrNull() ?: ""
+             completed = true
+             return null
+         } finally {
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/step/download/DownloadModStep.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/step/download/DownloadModStep.kt
+deleted file mode 100644
+index 6dd2f4c..0000000
+--- a/android/installer/app/src/main/java/app/revenge/manager/installer/step/download/DownloadModStep.kt
++++ /dev/null
+@@ -1,64 +0,0 @@
+-package app.revenge.manager.installer.step.download
+-
+-import androidx.compose.runtime.Stable
+-import app.revenge.manager.BuildConfig
+-import app.revenge.manager.R
+-import app.revenge.manager.installer.step.StepRunner
+-import app.revenge.manager.installer.step.download.base.DownloadStep
+-import app.revenge.manager.installer.util.SignedRelease
+-import io.ktor.client.HttpClient
+-import org.koin.core.component.inject
+-import java.io.File
+-
+-/**
+- * Downloads the Endcord Xposed module published by the Build workflow to the `builds-next` branch. The module is
+- * native code that goes into Discord, so it's only taken when the signed release next to it lists it, by size and
+- * SHA-256, and it's fetched from the address of that build itself.
+- */
+-@Stable
+-class DownloadModStep(
+-    workingDir: File
+-): DownloadStep() {
+-
+-    private val http: HttpClient by inject()
+-
+-    override val nameRes = R.string.step_dl_mod
+-
+-    override val destination = preferenceManager.DEFAULT_MODULE_LOCATION
+-    override val workingCopy = workingDir.resolve("xposed.apk")
+-
+-    /** The signed release the module has to be listed in; none for a module the user picked themselves */
+-    private var release: SignedRelease? = null
+-
+-    /** The SHA-256 of the signed loader this install takes, once checked; null for a module the user picked themselves */
+-    var signedLoaderSha256: String? = null
+-        private set
+-
+-    // The release's own address first, which the CDN can't answer with an older build; the branch's is what's left
+-    // when that one's gone, and the release still decides what's taken from it
+-    override val downloadFullUrl: String get() = release?.pinnedUrlOf(LOADER_FILE) ?: BuildConfig.LOADER_URL
+-    override val downloadFallbackUrl: String? get() = BuildConfig.LOADER_URL.takeIf { it != downloadFullUrl }
+-
+-    override suspend fun run(runner: StepRunner) {
+-        val accepted = preferenceManager.releaseSequence.toLongOrNull() ?: 0
+-        release = SignedRelease.fetch(http, BuildConfig.LOADER_URL, accepted).also {
+-            runner.logger.i("Verified Vyrcord release ${it.sequence}")
+-        }
+-        super.run(runner)
+-    }
+-
+-    override suspend fun verify() {
+-        super.verify()
+-        release?.let {
+-            it.require(LOADER_FILE, destination)
+-            preferenceManager.releaseSequence = it.sequence.toString()
+-            signedLoaderSha256 = it.sha256Of(LOADER_FILE)
+-        }
+-    }
+-
+-    companion object {
+-        /** The loader's name in a signed release */
+-        const val LOADER_FILE = "endcord-xposed.apk"
+-    }
+-
+-}
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/step/patching/AddModStep.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/step/patching/AddModStep.kt
+index d357a89..4caeb6b 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/installer/step/patching/AddModStep.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/installer/step/patching/AddModStep.kt
+@@ -6,7 +6,6 @@ import app.revenge.manager.domain.manager.PreferenceManager
+ import app.revenge.manager.installer.step.Step
+ import app.revenge.manager.installer.step.StepGroup
+ import app.revenge.manager.installer.step.StepRunner
+-import app.revenge.manager.installer.step.download.DownloadModStep
+ import org.koin.core.component.inject
+ import java.io.File
+ 
+@@ -27,7 +26,7 @@ class AddModStep(
+     override val nameRes = R.string.step_add_mod
+ 
+     override suspend fun run(runner: StepRunner) {
+-        val mod = runner.getCompletedStep<DownloadModStep>().workingCopy
++        val mod = runner.getCompletedStep<CopyEmbeddedModuleStep>().workingCopy
+ 
+         runner.logger.i("Adding ${BuildConfig.MOD_NAME}Xposed module with LSPatch")
+         val files = signedDir.listFiles()
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/installer/step/patching/CopyEmbeddedModuleStep.kt b/android/installer/app/src/main/java/app/revenge/manager/installer/step/patching/CopyEmbeddedModuleStep.kt
+new file mode 100644
+index 0000000..6e54d00
+--- /dev/null
++++ b/android/installer/app/src/main/java/app/revenge/manager/installer/step/patching/CopyEmbeddedModuleStep.kt
+@@ -0,0 +1,25 @@
++package app.revenge.manager.installer.step.patching
++
++import android.content.Context
++import app.revenge.manager.R
++import app.revenge.manager.installer.step.Step
++import app.revenge.manager.installer.step.StepGroup
++import app.revenge.manager.installer.step.StepRunner
++import org.koin.core.component.inject
++import java.io.File
++
++/** The installer APK signature covers the embedded native module. */
++class CopyEmbeddedModuleStep(workingDir: File) : Step() {
++    private val context: Context by inject()
++    val workingCopy = workingDir.resolve("xposed.apk")
++    override val group = StepGroup.PATCHING
++    override val nameRes = R.string.step_copy_embedded_mod
++
++    override suspend fun run(runner: StepRunner) {
++        workingCopy.parentFile?.mkdirs()
++        context.assets.open("vyrcord-loader.apk").use { source ->
++            workingCopy.outputStream().use { destination -> source.copyTo(destination) }
++        }
++        check(workingCopy.length() > 0) { "The embedded Vyrcord module is empty" }
++    }
++}
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/settings/AdvancedSettings.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/screen/settings/AdvancedSettings.kt
+index b407535..6943919 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/ui/screen/settings/AdvancedSettings.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/ui/screen/settings/AdvancedSettings.kt
+@@ -1,5 +1,6 @@
+ package app.revenge.manager.ui.screen.settings
+ 
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.WindowInsets
+ import androidx.compose.foundation.layout.padding
+@@ -18,7 +19,6 @@ import androidx.compose.material3.TopAppBarScrollBehavior
+ import androidx.compose.runtime.Composable
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.input.nestedscroll.nestedScroll
+-import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.res.stringResource
+ import androidx.core.net.toUri
+ import cafe.adriel.voyager.core.screen.Screen
+@@ -58,18 +58,6 @@ class AdvancedSettings: Screen {
+                     .readableWidth()
+                     .padding(bottom = DimenUtils.navBarPadding)
+             ) {
+-                SettingsItemChoice(
+-                    label = stringResource(R.string.settings_check_updates),
+-                    pref = prefs.updateDuration,
+-                    labelFactory = {
+-                        ctx.getString(it.labelRes)
+-                    },
+-                    onPrefChange = {
+-                        prefs.updateDuration = it
+-                        viewModel.updateCheckerDuration(it)
+-                    }
+-                )
+-
+                 SettingsItemChoice(
+                     label = stringResource(R.string.settings_mirror),
+                     pref = prefs.mirror,
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt
+index c506e26..aa84238 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/home/HomeViewModel.kt
+@@ -97,7 +97,6 @@ class HomeViewModel(
+ 
+     init {
+         getDiscordVersions()
+-        checkForUpdate()
+     }
+ 
+     fun getDiscordVersions() {
+@@ -111,7 +110,6 @@ class HomeViewModel(
+             versionsFailed = discordVersions == null
+             if (prefs.autoClearCache) autoClearCache()
+         }
+-        checkEndcordUpdate()
+     }
+ 
+     private fun checkEndcordUpdate() {
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/settings/AdvancedSettingsViewModel.kt b/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/settings/AdvancedSettingsViewModel.kt
+index cbad52f..a6eeb8b 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/settings/AdvancedSettingsViewModel.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/ui/viewmodel/settings/AdvancedSettingsViewModel.kt
+@@ -1,17 +1,12 @@
+ package app.revenge.manager.ui.viewmodel.settings
+ 
+ import android.content.Context
+-import androidx.work.ExistingPeriodicWorkPolicy
+-import androidx.work.PeriodicWorkRequestBuilder
+-import androidx.work.WorkManager
+ import cafe.adriel.voyager.core.model.ScreenModel
+ import cafe.adriel.voyager.core.model.screenModelScope
+ import app.revenge.manager.R
+ import app.revenge.manager.domain.manager.InstallMethod
+ import app.revenge.manager.domain.manager.PreferenceManager
+-import app.revenge.manager.domain.manager.UpdateCheckerDuration
+ import app.revenge.manager.installer.shizuku.ShizukuPermissions
+-import app.revenge.manager.updatechecker.worker.UpdateWorker
+ import app.revenge.manager.utils.installerCacheDir
+ import app.revenge.manager.utils.showToast
+ import kotlinx.coroutines.launch
+@@ -27,21 +22,6 @@ class AdvancedSettingsViewModel(
+         context.showToast(R.string.msg_cleared_cache)
+     }
+ 
+-    fun updateCheckerDuration(updateCheckerDuration: UpdateCheckerDuration) {
+-        val wm = WorkManager.getInstance(context)
+-        when (updateCheckerDuration) {
+-            UpdateCheckerDuration.DISABLED -> wm.cancelUniqueWork("app.revenge.manager.UPDATE_CHECK")
+-            else -> wm.enqueueUniquePeriodicWork(
+-                "app.revenge.manager.UPDATE_CHECK",
+-                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
+-                PeriodicWorkRequestBuilder<UpdateWorker>(
+-                    updateCheckerDuration.time,
+-                    updateCheckerDuration.unit
+-                ).build()
+-            )
+-        }
+-    }
+-
+     fun setInstallMethod(method: InstallMethod) {
+         when (method) {
+             InstallMethod.SHIZUKU -> screenModelScope.launch {
+diff --git a/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt b/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt
+index c0b98fc..0f42979 100644
+--- a/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt
++++ b/android/installer/app/src/main/java/app/revenge/manager/updatechecker/EndcordUpdate.kt
+@@ -3,7 +3,6 @@ package app.revenge.manager.updatechecker
+ 
+ import app.revenge.manager.BuildConfig
+ import app.revenge.manager.domain.manager.PreferenceManager
+-import app.revenge.manager.installer.step.download.DownloadModStep
+ import app.revenge.manager.installer.util.SignedRelease
+ import io.ktor.client.HttpClient
+ import kotlinx.coroutines.Dispatchers
+@@ -37,7 +36,7 @@ suspend fun PreferenceManager.installedLoader(): String = installedLoaderSha256.
+ /** The SHA-256 of the loader in the newest signed release; throws when that can't be fetched or isn't valid */
+ suspend fun publishedLoader(http: HttpClient, prefs: PreferenceManager): String? {
+     val accepted = prefs.releaseSequence.toLongOrNull() ?: 0
+-    return SignedRelease.fetch(http, BuildConfig.LOADER_URL, accepted).sha256Of(DownloadModStep.LOADER_FILE)
++    return SignedRelease.fetch(http, BuildConfig.LOADER_URL, accepted).sha256Of("endcord-xposed.apk")
+ }
+ 
+ /**
+diff --git a/android/installer/app/src/main/res/values/strings.xml b/android/installer/app/src/main/res/values/strings.xml
+index 352c4e4..5e51c15 100644
+--- a/android/installer/app/src/main/res/values/strings.xml
++++ b/android/installer/app/src/main/res/values/strings.xml
+@@ -34,6 +34,7 @@
+     <string name="step_dl_lang">Downloading language apk</string>
+     <string name="step_dl_res">Downloading resources apk</string>
+     <string name="step_dl_mod">Downloading Vyrcord</string>
++    <string name="step_copy_embedded_mod">Preparing the embedded Vyrcord module</string>
+ 
+     <string name="step_change_icon">Changing app icon</string>
+     <string name="step_patch_manifests">Patching app manifests</string>
+diff --git a/android/installer/gradle.properties b/android/installer/gradle.properties
+index fd8b702..8867a43 100644
+--- a/android/installer/gradle.properties
++++ b/android/installer/gradle.properties
+@@ -5,4 +5,4 @@ android.nonFinalResIds = false
+ kotlin.code.style = official
+ org.gradle.parallel = true
+ org.gradle.caching = true
+-version = 0.2.0
++version = 0.2.4
+diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt
+index 9f4362f..0760858 100644
+--- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt
++++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/Constants.kt
+@@ -17,8 +17,7 @@ object RevengeConstants {
+         get() = "EndcordXposed/$LOADER_VERSION"
+ 
+     /**
+-     * Fallback Hermes bundle shipped inside this APK's `assets/` directory.
+-     * Loaded by [io.github.revenge.xposed.tweaks.revengeScriptLoader] when the cached `bundle.js` isn't available.
++     * Vyrcord JavaScript bundle shipped inside this APK's assets.
+      */
+     const val FALLBACK_BUNDLE_ASSET = "assets://revenge.bundle"
+ }
+diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeBundleManifest.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeBundleManifest.kt
+index 35bc3f6..cb9986c 100644
+--- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeBundleManifest.kt
++++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeBundleManifest.kt
+@@ -50,15 +50,6 @@ lateinit var bundleManifest: BundleManifest
+ val revengeBundleManifest by tweak {
+     logger = log
+ 
+-    runCatching { RevengeUpdater.readBundleManifest() }
+-        .onFailure { log.e("Unable to read downloaded bundle manifest", it) }
+-        .getOrNull()?.let {
+-            if (setBundleManifest(it)) {
+-                log.i("Remote bundle manifest: $bundleManifest")
+-                return@tweak
+-            }
+-        }
+-
+     log.i("Using module bundle manifest...")
+     runCatching {
+         XModuleResources.createInstance(modulePath, null)
+diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt
+index fbca741..0dda1ad 100644
+--- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt
++++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeScriptLoader.kt
+@@ -1,90 +1,15 @@
+ package io.github.revenge.xposed.tweaks
+ 
+ import io.github.revenge.xposed.RevengeConstants
+-import io.github.revenge.xposed.ensureDir
+-import io.github.revenge.xposed.ensureFile
+-import io.github.revenge.xposed.isDebuggable
+ import io.github.revenge.xposed.tweak
+-import io.github.revenge.xposed.tweaks.base.InjectorScope
+ import io.github.revenge.xposed.tweaks.base.registerScriptInjector
+-import io.github.revenge.xposed.tweaks.plugins.repos.sha256Hex
+-import kotlinx.coroutines.runBlocking
+-import kotlinx.coroutines.withTimeout
+-import java.io.File
+-import java.util.concurrent.ConcurrentHashMap
+ 
+-/**
+- * Waits for script updates and loads the Revenge bundle. Depends on [io.github.revenge.xposed.tweaks.base.scriptLoader].
+- *
+- * 1. Lets the user answer about a custom bundle link first, when one waits to be allowed ([RevengeUpdater.awaitCustomUrlAnswer]).
+- * 2. Awaits the bundle download from [revengeUpdater].
+- * 3. Runs the files under `files/pyoncord/preloads/`: in an app that isn't a developer's own build, only those Endcord
+- *    itself puts there ([planPreloads]).
+- * 4. Loads `cache/revenge/bundle.js` (downloaded copy) if present and, when it is bytecode, of this Discord's version.
+- * 5. Falls back to the in-APK `assets://revenge.bundle` asset shipped with this module.
+- */
++/** Loads only the bundle included in this signed APK. */
+ val revengeScriptLoader by tweak {
+-    val dataDir = appInfo.dataDir
+-    val debuggable = appInfo.isDebuggable
+-    val filesDir = File(dataDir, RevengeConstants.FILES_DIR).apply { ensureDir() }
+-    val cacheDir = File(dataDir, RevengeConstants.CACHE_DIR).apply { ensureDir() }
+-    val preloadsDir = File(filesDir, RevengeConstants.PRELOADS_DIR).apply { ensureDir() }
+-    val mainScript = File(cacheDir, RevengeConstants.MAIN_SCRIPT_FILE).apply { ensureFile() }
+-
+-    registerScriptInjector { scope: InjectorScope ->
+-        runRevengeScripts(scope, preloadsDir, mainScript, debuggable)
+-    }
+-}
+-
+-/** Preloads already said to be refused in this process: each is logged once */
+-private val refusedPreloadsLogged = ConcurrentHashMap.newKeySet<String>()
+-
+-private fun runRevengeScripts(scope: InjectorScope, preloadsDir: File, mainScript: File, debuggable: Boolean) {
+-    val log = scope.tweakLog
+-    log.i("Running Endcord custom scripts...")
+-
+-    runCatching { RevengeUpdater.awaitCustomUrlAnswer() }.onFailure { log.w("Waiting for the custom bundle URL's answer failed", it) }
+-
+-    // Discord's start waits here. With a downloaded copy, Endcord starts from it at once and the update check carries on
+-    // in the background (an update that lands asks to reload); only the very first start waits for the download, and
+-    // the first after Discord moved to a Hermes that the saved bytecode doesn't run on.
+-    if (!RevengeUpdater.hasUsableBundle()) runBlocking {
+-        try {
+-            withTimeout(RevengeUpdater.TIMEOUT) { RevengeUpdater.downloadReady.await() }
+-        } catch (e: Throwable) {
+-            log.w("Bundle download did not complete", e)
+-        }
+-    }
+-
+-    try {
+-        val files = preloadsDir.walk().filter { it.isFile }.sorted().toList()
+-        val plan = planPreloads(files, debuggable, sha256Of = { runCatching { sha256Hex(it.readBytes()) }.getOrNull() })
+-        PreloadStatus.ran = plan.run.size
+-        PreloadStatus.refused = plan.refused.size
+-        for (f in plan.refused) {
+-            if (refusedPreloadsLogged.add(f.absolutePath)) {
+-                log.w("Not running a preload Endcord didn't put there (not a developer's own build of the app): ${f.absolutePath}")
+-            }
+-        }
+-        for (f in plan.run) {
+-            log.d("Running preload: ${f.absolutePath}")
+-            scope.runFile(f.absolutePath)
+-        }
+-
+-        // A new bundle that didn't come up three times in a row is replaced by the one before it, before it runs again
+-        if (RevengeUpdater.hasUsableBundle()) RevengeUpdater.beforeBundleLoad()
+-
+-        if (RevengeUpdater.hasUsableBundle()) {
+-            log.i("Loading downloaded bundle: ${mainScript.absolutePath}")
+-            RevengeUpdater.bundleLoaded = true
+-            RevengeUpdater.noteLoaded("downloaded")
+-            scope.runFile(mainScript.absolutePath)
+-        } else {
+-            log.i("No downloaded bundle that runs on this Discord; falling back to ${RevengeConstants.FALLBACK_BUNDLE_ASSET}")
+-            RevengeUpdater.noteLoaded("builtin")
++    registerScriptInjector { scope ->
++        runCatching {
+             scope.runAsset(RevengeConstants.FALLBACK_BUNDLE_ASSET)
+-        }
+-    } catch (e: Throwable) {
+-        log.e("Unable to run Endcord scripts", e)
++            RevengeUpdater.noteLoaded("builtin")
++        }.onFailure { scope.tweakLog.e("Unable to load the embedded Vyrcord bundle", it) }
+     }
+ }
+diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt
+index 83b0603..ce95e8e 100644
+--- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt
++++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/RevengeUpdater.kt
+@@ -610,18 +610,8 @@ object RevengeUpdater {
+     }
+ }
+ 
+-/**
+- * Wires [RevengeUpdater] into the lifecycle. Loads the loader config once the target [android.content.Context]
+- * is available, then kicks off the first download.
+- */
++// Initializes local state for the diagnostics bridge without scheduling network work.
+ val revengeUpdater by tweak {
+-    RevengeUpdater.init(appInfo.dataDir, debuggable = appInfo.isDebuggable)
+-
+-    withAppContext { ctx ->
+-        RevengeUpdater.attachContext(ctx)
+-        RevengeUpdater.bytecodeVersion = HermesBytecode.version(ctx)
+-        RevengeUpdater.downloadScript(userInitiated = false, showDialog = false)
+-    }
+-
+-    withAppActivity { activity -> RevengeUpdater.askAboutCustomUrl(activity) }
++    RevengeUpdater.init(appInfo.dataDir, debuggable = false)
++    withAppContext { ctx -> RevengeUpdater.attachContext(ctx) }
+ }
+diff --git a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/base/ScriptLoader.kt b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/base/ScriptLoader.kt
+index 9b5d813..8e44d9b 100644
+--- a/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/base/ScriptLoader.kt
++++ b/android/loader/app/src/main/kotlin/io/github/revenge/xposed/tweaks/base/ScriptLoader.kt
+@@ -22,7 +22,7 @@ class InjectorScope internal constructor(
+     val tweakLog get() = tweak.log
+ 
+     /**
+-     * Load a Hermes bytecode asset from this module's APK at `assets://<name>`.
++     * Load a JavaScript or Hermes bytecode asset from this module's APK at `assets://<name>`.
+      */
+     fun runAsset(name: String) {
+         if (!::resources.isInitialized) {
+diff --git a/bundle/bun.lock b/bundle/bun.lock
+index 682217c..d5d2cc4 100644
+--- a/bundle/bun.lock
++++ b/bundle/bun.lock
+@@ -20,7 +20,6 @@
+         "moment": "^2.30.1",
+         "react-native": "0.81.4",
+         "react-native-reanimated": "^3.18.0",
+-        "react-native-webview": "^13.16.0",
+         "spitroast": "^1.4.4",
+         "type-fest": "^4.41.0",
+       },
+@@ -445,22 +444,6 @@
+ 
+     "@typescript-eslint/visitor-keys": ["@typescript-eslint/visitor-keys@7.18.0", "", { "dependencies": { "@typescript-eslint/types": "7.18.0", "eslint-visitor-keys": "^3.4.3" } }, "sha512-cDF0/Gf81QpY3xYyJKDV14Zwdmid5+uuENhjH2EqFaF0ni+yAyq/LzMaIJdhNJXZI7uLzwIlA+V7oWoyn6Curg=="],
+ 
+-    "@typescript/native-preview": ["@typescript/native-preview@7.0.0-dev.20260701.1", "", { "optionalDependencies": { "@typescript/native-preview-darwin-arm64": "7.0.0-dev.20260701.1", "@typescript/native-preview-darwin-x64": "7.0.0-dev.20260701.1", "@typescript/native-preview-linux-arm": "7.0.0-dev.20260701.1", "@typescript/native-preview-linux-arm64": "7.0.0-dev.20260701.1", "@typescript/native-preview-linux-x64": "7.0.0-dev.20260701.1", "@typescript/native-preview-win32-arm64": "7.0.0-dev.20260701.1", "@typescript/native-preview-win32-x64": "7.0.0-dev.20260701.1" }, "bin": { "tsgo": "bin/tsgo" } }, "sha512-eXPtWsAj0s06kHWVDlBj7ABwoyNDHuW2gCbQ+bYGlyymDYteiAydelhyhyzUsenzGraPLdd/OPwEUB8/KUdpBw=="],
+-
+-    "@typescript/native-preview-darwin-arm64": ["@typescript/native-preview-darwin-arm64@7.0.0-dev.20260701.1", "", { "os": "darwin", "cpu": "arm64" }, "sha512-rm3v+3Mcrj91NPwG0mjaLfbJjydCDX/skF82cQw0K6XWsEK7wHmpLEF1xPOWGnV05RhTYJac9VoKUjgcADkbXA=="],
+-
+-    "@typescript/native-preview-darwin-x64": ["@typescript/native-preview-darwin-x64@7.0.0-dev.20260701.1", "", { "os": "darwin", "cpu": "x64" }, "sha512-jtbtV3A+cmkmDuqs56Qj3Hb+NmOAMHFX+FTLhCagJybjsng1lOl1h8vYaYg3F6EMgSiZI66hIpB9TMi3n8jFEw=="],
+-
+-    "@typescript/native-preview-linux-arm": ["@typescript/native-preview-linux-arm@7.0.0-dev.20260701.1", "", { "os": "linux", "cpu": "arm" }, "sha512-c22PWjLMecd2xsAZRlpC1mnr8GZUjnFS32URPd2NhKOEx/6Dp7bPZvI+7NNXDXTew/fkgAaZvhLTWHGG64gqGw=="],
+-
+-    "@typescript/native-preview-linux-arm64": ["@typescript/native-preview-linux-arm64@7.0.0-dev.20260701.1", "", { "os": "linux", "cpu": "arm64" }, "sha512-SPEfXZhCRff6kPYrqJIkKkKBy1rxPk0Wmam7U0AOuMQtXTNPmqCtx54J/F6nfGR89ATTDTDr69MujFAG+lFQVg=="],
+-
+-    "@typescript/native-preview-linux-x64": ["@typescript/native-preview-linux-x64@7.0.0-dev.20260701.1", "", { "os": "linux", "cpu": "x64" }, "sha512-Y9NX6qGOCQD4zdCXJCABB8TL3IkFsWVlwMQ3OGtQ8A/OzyIFN01QyHWFgB5AJFZQoasryb+nnhu9r2IY5KpBwA=="],
+-
+-    "@typescript/native-preview-win32-arm64": ["@typescript/native-preview-win32-arm64@7.0.0-dev.20260701.1", "", { "os": "win32", "cpu": "arm64" }, "sha512-7IRD34O2Kp7mIplQEC/HgLyehmKL1FGlTYhlAqxxZfKhSt694yytd2dCCnxMMA/aPHjcqBke04wNPOOhQ2ezcA=="],
+-
+-    "@typescript/native-preview-win32-x64": ["@typescript/native-preview-win32-x64@7.0.0-dev.20260701.1", "", { "os": "win32", "cpu": "x64" }, "sha512-zVfayHxvFZAQ0hJbegDcfhJamyQpLn6ahMDATAra+EkA3+/nbTW3VjCJ3h1V2PSNTY9rTPzGroFURV5cvErh3A=="],
+-
+     "@ungap/structured-clone": ["@ungap/structured-clone@1.3.2", "", {}, "sha512-5jsZFwgR5rTdKwidH9Qmat75RKwqfpKlWWB1frDkljN127mwqBu8K0PYo7/hFpF03IEJpfVPpCQDY/eDx3iHvA=="],
+ 
+     "@webgpu/types": ["@webgpu/types@0.1.21", "", {}, "sha512-pUrWq3V5PiSGFLeLxoGqReTZmiiXwY3jRkIG5sLLKjyqNxrwm/04b4nw7LSmGWJcKk59XOM/YRTUwOzo4MMlow=="],
+@@ -1291,8 +1274,6 @@
+ 
+     "react-native-reanimated": ["react-native-reanimated@3.19.5", "", { "dependencies": { "@babel/plugin-transform-arrow-functions": "^7.0.0-0", "@babel/plugin-transform-class-properties": "^7.0.0-0", "@babel/plugin-transform-classes": "^7.0.0-0", "@babel/plugin-transform-nullish-coalescing-operator": "^7.0.0-0", "@babel/plugin-transform-optional-chaining": "^7.0.0-0", "@babel/plugin-transform-shorthand-properties": "^7.0.0-0", "@babel/plugin-transform-template-literals": "^7.0.0-0", "@babel/plugin-transform-unicode-regex": "^7.0.0-0", "@babel/preset-typescript": "^7.16.7", "convert-source-map": "^2.0.0", "invariant": "^2.2.4", "react-native-is-edge-to-edge": "1.1.7" }, "peerDependencies": { "@babel/core": "^7.0.0-0", "react": "*", "react-native": "*" } }, "sha512-bd4AwIkBAaY4BjrgpSoKjEaRG/tXD756F5nGuiH5IMBSKN8tRdUEA8hWZCyIo/R6/kha/tVSoCqodVUACh7ZWw=="],
+ 
+-    "react-native-webview": ["react-native-webview@13.17.0", "", { "dependencies": { "@typescript/native-preview": "^7.0.0-dev.20260301.1", "escape-string-regexp": "^4.0.0", "invariant": "2.2.4" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-nu0OCC4xa9K5nihup2l2eDlOtQZ4mgMf0LN0EuP0/0JsLtqmMjGihIEO3NZ/rDHZ8uErORYUTp73naVeH0tG1g=="],
+-
+     "react-reconciler": ["react-reconciler@0.27.0", "", { "dependencies": { "loose-envify": "^1.1.0", "scheduler": "^0.21.0" }, "peerDependencies": { "react": "^18.0.0" } }, "sha512-HmMDKciQjYmBRGuuhIaKA1ba/7a+UsM5FzOZsMO2JYHt9Jh8reCb7j1eDC95NOyUlKM9KRyvdx0flBuDvYSBoA=="],
+ 
+     "react-refresh": ["react-refresh@0.14.2", "", {}, "sha512-jCvmsr+1IUSMUyzOkRcvnVbX3ZYC6g9TDrDbFuFmRDq7PD4yaGbLKNQL6k2jnArV8hjYxh7hVhAZB6s9HDGpZA=="],
+diff --git a/bundle/package.json b/bundle/package.json
+index c47a7c3..abbda94 100644
+--- a/bundle/package.json
++++ b/bundle/package.json
+@@ -56,7 +56,6 @@
+         "moment": "^2.30.1",
+         "react-native": "0.81.4",
+         "react-native-reanimated": "^3.18.0",
+-        "react-native-webview": "^13.16.0",
+         "spitroast": "^1.4.4",
+         "type-fest": "^4.41.0"
+     },
+diff --git a/bundle/shims/depsModule.ts b/bundle/shims/depsModule.ts
+index 54c516c..cccc4d5 100644
+--- a/bundle/shims/depsModule.ts
++++ b/bundle/shims/depsModule.ts
+@@ -7,5 +7,4 @@ module.exports = {
+     "moment": findByPropsLazy("isMoment"),
+     "chroma-js": findByPropsLazy("brewer"),
+     "lodash": findByPropsLazy("forEachRight"),
+-    "react-native-webview": findByPropsLazy("WebView")
+ };
+diff --git a/bundle/src/core/ui/settings/pages/Fonts/FontCard.tsx b/bundle/src/core/ui/settings/pages/Fonts/FontCard.tsx
+index 24c21dd..ffdc5be 100644
+--- a/bundle/src/core/ui/settings/pages/Fonts/FontCard.tsx
++++ b/bundle/src/core/ui/settings/pages/Fonts/FontCard.tsx
+@@ -5,68 +5,11 @@ import { useProxy } from "@core/vendetta/storage";
+ import { FontDefinition, fonts, selectFont } from "@lib/addons/fonts";
+ import { findAssetId } from "@lib/api/assets";
+ import { BundleUpdaterManager } from "@lib/api/native/modules";
+-import { createStyles, TextStyleSheet } from "@lib/ui/styles";
+-import { lazyDestructure } from "@lib/utils/lazy";
+-import { findByProps } from "@metro";
+-import { NavigationNative, tokens } from "@metro/common";
++import { NavigationNative } from "@metro/common";
+ import { Button, Card, IconButton, Stack, Text } from "@metro/common/components";
+-import { useMemo, useState } from "react";
+-import { PixelRatio, View } from "react-native";
+-import { WebView } from "react-native-webview";
++import { View } from "react-native";
+ 
+ import FontEditor from "./FontEditor";
+-import previewHtml from "./preview.html";
+-
+-const { useToken } = lazyDestructure(() => findByProps("useToken"));
+-
+-const useStyles = createStyles({
+-    full: {
+-        position: "absolute",
+-        inset: 0,
+-        width: "100%",
+-        height: "100%"
+-    }
+-});
+-
+-function FontPreview({ font }: { font: FontDefinition; }) {
+-    const [loaded, setLoaded] = useState(false);
+-    const styles = useStyles();
+-
+-    const TEXT_DEFAULT = useToken(tokens.colors.TEXT_DEFAULT);
+-    const { fontFamily: fontFamilyList, fontSize } = TextStyleSheet["text-md/medium"];
+-    const fontFamily = fontFamilyList!.split(/,/g)[0];
+-
+-    const props = useMemo(() => ({
+-        family: font.main[fontFamily],
+-        size: fontSize! * PixelRatio.getFontScale(),
+-        color: TEXT_DEFAULT,
+-        text:
+-            "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.",
+-    }), [font.main, fontFamily, fontSize, TEXT_DEFAULT]);
+-
+-    return <View style={{ width: "100%", height: 64 }}>
+-        <WebView
+-            onMessage={() => setLoaded(true)}
+-            source={{
+-                // As a function, so "$" patterns in a font's link aren't replaced as well, and with "<" escaped, so a
+-                // link with "</script>" in it can't end the script
+-                html: previewHtml.replace("$$props", () => JSON.stringify(props).replace(/</g, "\\u003c"))
+-            }}
+-            javaScriptEnabled
+-            scrollEnabled={false}
+-            overScrollMode="never"
+-            showsHorizontalScrollIndicator={false}
+-            showsVerticalScrollIndicator={false}
+-            pointerEvents="none"
+-            style={[styles.full, { backgroundColor: "transparent", opacity: Number(loaded) }]}
+-        />
+-        {!loaded && <View style={[styles.full, { justifyContent: "center", alignItems: "center" }]}>
+-            <Text color="text-muted" variant="heading-lg/semibold">
+-                {t("Loading...")}
+-            </Text>
+-        </View>}
+-    </View>;
+-}
+ 
+ export default function FontCard({ item: font }: CardWrapper<FontDefinition>) {
+     useProxy(fonts);
+@@ -120,7 +63,7 @@ export default function FontCard({ item: font }: CardWrapper<FontDefinition>) {
+                         </Stack>
+                     </View>
+                 </View>
+-                <FontPreview font={font} />
++                {selected && <Text variant="text-md/medium" color="text-default">{t("The quick brown fox jumps over the lazy dog.")}</Text>}
+             </Stack>
+         </Card>
+     );
+diff --git a/bundle/src/core/ui/settings/pages/Fonts/preview.html b/bundle/src/core/ui/settings/pages/Fonts/preview.html
+deleted file mode 100644
+index 46f3a25..0000000
+--- a/bundle/src/core/ui/settings/pages/Fonts/preview.html
++++ /dev/null
+@@ -1,18 +0,0 @@
+-<head><meta name="viewport" content="initial-scale=1.0"></head>
+-<body style="overflow: hidden; padding: 0; margin: 0;"></body>
+-<script>
+-    const props = $$props;
+-
+-    new FontFace("Preview", `url(${props.family})`).load().then((font) => {
+-        document.fonts.add(font);
+-
+-        const p = document.createElement("p");
+-        p.textContent = props.text;
+-        p.style.fontFamily = font.family;
+-        p.style.fontSize = `${props.size}px`;
+-        p.style.color = props.color;
+-
+-        document.body.appendChild(p);
+-        ReactNativeWebView.postMessage(true);
+-    });
+-</script>
+\ No newline at end of file
+diff --git a/bundle/src/core/ui/settings/pages/General/index.tsx b/bundle/src/core/ui/settings/pages/General/index.tsx
+index 9c2bc38..12dc5b7 100644
+--- a/bundle/src/core/ui/settings/pages/General/index.tsx
++++ b/bundle/src/core/ui/settings/pages/General/index.tsx
+@@ -3,7 +3,6 @@ import { getLanguage, LANGUAGES, Strings, t } from "@core/i18n";
+ import { EndcordIcon } from "@core/ui/settings";
+ import About from "@core/ui/settings/pages/General/About";
+ import Backup from "@core/ui/settings/pages/General/Backup";
+-import Updates from "@core/ui/settings/pages/General/Updates";
+ import { useProxy } from "@core/vendetta/storage";
+ import { findAssetId } from "@lib/api/assets";
+ import { getDebugInfo } from "@lib/api/debug";
+@@ -48,7 +47,6 @@ export default function General() {
+                         })}
+                     />
+                 </TableRowGroup>
+-                <Updates />
+                 <TableRadioGroup
+                     title={t("Language")}
+                     value={settings.language ?? "auto"}
+diff --git a/bundle/src/plugins/copyChannelMention/index.ts b/bundle/src/plugins/copyChannelMention/index.ts
+new file mode 100644
+index 0000000..704a4b2
+--- /dev/null
++++ b/bundle/src/plugins/copyChannelMention/index.ts
+@@ -0,0 +1,26 @@
++import { t, tx } from "@core/i18n";
++
++import { definePlugin } from "../api";
++import { addMessageAction, copy, getChannel } from "../hooks";
++
++const serverChannel = (channel: any) => channel?.guild_id ?? channel?.guildId;
++
++export default definePlugin({
++    id: "vyrcord.copy-channel-mention",
++    name: "CopyChannelMention",
++    description: tx("Copy the current server channel mention from the message menu"),
++    icon: "AtIcon",
++    tags: ["Utility"],
++    start({ cleanup }) {
++        cleanup(addMessageAction({
++            key: "vyrcord-copy-channel-mention",
++            label: () => t("Copy Channel Mention"),
++            icon: "AtIcon",
++            visible: (message, channel) => !!serverChannel(channel ?? getChannel(message.channel_id)),
++            onPress: (message, channel) => {
++                const id = channel?.id ?? message.channel_id;
++                if (id && serverChannel(channel ?? getChannel(id))) copy(`<#${id}>`);
++            },
++        }));
++    },
++});
+diff --git a/bundle/src/plugins/copyMessageTimestamp/index.ts b/bundle/src/plugins/copyMessageTimestamp/index.ts
+new file mode 100644
+index 0000000..828f45d
+--- /dev/null
++++ b/bundle/src/plugins/copyMessageTimestamp/index.ts
+@@ -0,0 +1,21 @@
++import { t, tx } from "@core/i18n";
++
++import { definePlugin } from "../api";
++import { addMessageAction, copy, snowflakeTime } from "../hooks";
++
++export default definePlugin({
++    id: "vyrcord.copy-message-timestamp",
++    name: "CopyMessageTimestamp",
++    description: tx("Copy a Discord timestamp from the message menu"),
++    icon: "ClockIcon",
++    tags: ["Chat", "Utility"],
++    start({ cleanup }) {
++        cleanup(addMessageAction({
++            key: "vyrcord-copy-message-timestamp",
++            label: () => t("Copy Message Timestamp"),
++            icon: "ClockIcon",
++            visible: message => /^\d{17,20}$/.test(message.id ?? ""),
++            onPress: message => copy(`<t:${Math.floor(snowflakeTime(message.id) / 1000)}:F>`),
++        }));
++    },
++});
+diff --git a/bundle/src/plugins/customProfile/index.tsx b/bundle/src/plugins/customProfile/index.tsx
+index 941302f..159f813 100644
+--- a/bundle/src/plugins/customProfile/index.tsx
++++ b/bundle/src/plugins/customProfile/index.tsx
+@@ -311,6 +311,7 @@ function hookProfile(profile: any, userId: string) {
+ const plugin = definePlugin({
+     id: "endcord.custom-profile",
+     name: "CustomProfile",
++    enabledByDefault: true,
+     description: tx("Visually customize your Discord profile (username, PFP, banner, badges, bio...). Other Endcord users see it too."),
+     popular: 1,
+     icon: "UserCircleIcon",
+diff --git a/bundle/src/plugins/descriptions.json b/bundle/src/plugins/descriptions.json
+index 0a9312a..d216e31 100644
+--- a/bundle/src/plugins/descriptions.json
++++ b/bundle/src/plugins/descriptions.json
+@@ -52,9 +52,11 @@
+     "endcord.color-text": "/color writes your message in color, using the colored code blocks Discord can show.",
+     "endcord.console-janitor": "Turns off Discord's console logging, which saves work on slower phones",
+     "endcord.content-warning": "Hides messages with trigger words you choose behind a spoiler you tap to reveal",
++    "vyrcord.copy-channel-mention": "Copy the current server channel mention from the message menu",
+     "endcord.copy-emoji-markdown": "Allows you to copy emojis as formatted string (<:blobcatcozy:1026533070955872337>)",
+     "endcord.copy-file-contents": "Copy the contents of text file attachments from the message menu",
+     "endcord.copy-media-link": "Copy the link of a message's images, videos and files from the message menu",
++    "vyrcord.copy-message-timestamp": "Copy a Discord timestamp from the message menu",
+     "endcord.copy-profile-colors": "Copy the profile theme colors of a message's author from the message menu",
+     "endcord.copy-status-urls": "Copy the links in the status of a message's author from the message menu",
+     "endcord.copy-sticker-links": "Adds the ability to copy & open Sticker links",
+@@ -149,6 +151,7 @@
+     "endcord.id-translater": "Automatically translates Discord IDs to clickable @ mentions or # references",
+     "endcord.idle-auto-restart": "Reloads Discord when you come back after leaving it in the background for a while, so it starts fresh, but never during a call",
+     "endcord.ignore-calls": "Allows you to ignore calls from specific users or dm groups.",
++    "vyrcord.image-filename": "Show and copy image attachment names from the message menu",
+     "endcord.image-link": "Never hide image links in messages, even if it's the only content",
+     "endcord.implicit-relationships": "See the people Discord thinks you talk to most, even if they aren't your friends, with /implicit",
+     "endcord.in-role": "See who has a role with /inrole",
+@@ -227,6 +230,7 @@
+     "endcord.quick-delete": "Delete your last message in a channel with /deletelast, or any of yours from the message menu without confirming",
+     "endcord.quick-mention": "Mention a message's author from the message menu",
+     "endcord.quick-theme-switcher": "Switch between your installed themes with /theme or a button beside the message box",
++    "vyrcord.quote-message": "Copy the message as a quote with its author and link",
+     "endcord.quoter": "Quote a message into your message box, or make an inspirational quote picture of it to send, from the message menu",
+     "endcord.quotes": "Send a random famous quote with /quote",
+     "endcord.random-facts": "Send a random fact with /fact",
+diff --git a/bundle/src/plugins/imageFilename/index.ts b/bundle/src/plugins/imageFilename/index.ts
+new file mode 100644
+index 0000000..8213336
+--- /dev/null
++++ b/bundle/src/plugins/imageFilename/index.ts
+@@ -0,0 +1,34 @@
++import { t, tx } from "@core/i18n";
++
++import { definePlugin } from "../api";
++import { addMessageAction, copy } from "../hooks";
++import { pickOne } from "../shared/actions";
++
++function filenames(message: any): string[] {
++    const attachments: { filename?: string; content_type?: string; contentType?: string }[] = message.attachments ?? [];
++    return attachments.flatMap(attachment => {
++        const name = attachment.filename;
++        const type = attachment.content_type ?? attachment.contentType ?? "";
++        return name && (/^image\//.test(type) || /\.(png|jpe?g|gif|webp|avif|heic|bmp|svg)$/i.test(name)) ? [name] : [];
++    });
++}
++
++export default definePlugin({
++    id: "vyrcord.image-filename",
++    name: "ImageFilename",
++    description: tx("Show and copy image attachment names from the message menu"),
++    icon: "ImageIcon",
++    tags: ["Media", "Utility"],
++    start({ cleanup }) {
++        cleanup(addMessageAction({
++            key: "vyrcord-image-filename",
++            icon: "ImageIcon",
++            label: message => {
++                const names = filenames(message);
++                return names.length === 1 ? names[0] : t("Image filenames");
++            },
++            visible: message => filenames(message).length > 0,
++            onPress: message => pickOne(t("Image filenames"), filenames(message), name => name, name => copy(name)),
++        }));
++    },
++});
+diff --git a/bundle/src/plugins/manifest.ts b/bundle/src/plugins/manifest.ts
+index 45fb4b9..0e743f5 100644
+--- a/bundle/src/plugins/manifest.ts
++++ b/bundle/src/plugins/manifest.ts
+@@ -75,9 +75,11 @@ export const manifest: PluginInfo[] = [
+     { id: "endcord.color-text", name: "ColorText", icon: "PaintPaletteIcon", tags: ["Chat", "Fun"] },
+     { id: "endcord.console-janitor", name: "ConsoleJanitor", icon: "TrashIcon", tags: ["Utility"], hasSettings: true },
+     { id: "endcord.content-warning", name: "ContentWarning", icon: "EyeSlashIcon", tags: ["Chat", "Privacy"], hasSettings: true },
++    { id: "vyrcord.copy-channel-mention", name: "CopyChannelMention", icon: "AtIcon", tags: ["Utility"] },
+     { id: "endcord.copy-emoji-markdown", name: "CopyEmojiMarkdown", icon: "ReactionIcon", tags: ["Emotes"] },
+     { id: "endcord.copy-file-contents", name: "CopyFileContents", icon: "CopyIcon", tags: ["Utility"] },
+     { id: "endcord.copy-media-link", name: "CopyMediaLink", icon: "LinkIcon", tags: ["Media", "Utility"] },
++    { id: "vyrcord.copy-message-timestamp", name: "CopyMessageTimestamp", icon: "ClockIcon", tags: ["Chat", "Utility"] },
+     { id: "endcord.copy-profile-colors", name: "CopyProfileColors", icon: "PaintPaletteIcon", tags: ["Utility", "Customisation"] },
+     { id: "endcord.copy-status-urls", name: "CopyStatusUrls", icon: "LinkIcon", tags: ["Utility"] },
+     { id: "endcord.copy-sticker-links", name: "CopyStickerLinks", icon: "StickerIcon", tags: ["Emotes", "Utility"] },
+@@ -89,7 +91,7 @@ export const manifest: PluginInfo[] = [
+     { id: "endcord.currency-converter", name: "CurrencyConverter", icon: "ShopIcon", tags: ["Utility"] },
+     { id: "endcord.custom-commands", name: "CustomCommands", icon: "SlashBoxIcon", tags: ["Chat", "Utility"], hasSettings: true },
+     { id: "endcord.custom-idle", name: "CustomIdle", icon: "BellZIcon", tags: ["Utility"] },
+-    { id: "endcord.custom-profile", name: "CustomProfile", popular: 1, icon: "UserCircleIcon", tags: ["Appearance", "Customisation"], hasSettings: true },
++    { id: "endcord.custom-profile", name: "CustomProfile", popular: 1, icon: "UserCircleIcon", tags: ["Appearance", "Customisation"], enabledByDefault: true, hasSettings: true },
+     { id: "endcord.custom-rpc", name: "CustomRPC", icon: "GameControllerIcon", tags: ["Customisation"], hasSettings: true },
+     { id: "endcord.custom-reaction-buttons", name: "CustomReactionButtons", icon: "ReactionIcon", tags: ["Emotes", "Chat"], hasSettings: true },
+     { id: "endcord.custom-sounds", name: "CustomSounds", icon: "MusicIcon", tags: ["Customisation", "Notifications"], hasSettings: true },
+@@ -172,6 +174,7 @@ export const manifest: PluginInfo[] = [
+     { id: "endcord.id-translater", name: "ID Translater", icon: "IdIcon", tags: ["Chat", "Utility"], hasSettings: true },
+     { id: "endcord.idle-auto-restart", name: "IdleAutoRestart", icon: "RetryIcon", tags: ["Utility"], hasSettings: true },
+     { id: "endcord.ignore-calls", name: "IgnoreCalls", icon: "PhoneHangUpIcon", tags: ["Privacy", "Voice"], hasSettings: true },
++    { id: "vyrcord.image-filename", name: "ImageFilename", icon: "ImageIcon", tags: ["Media", "Utility"] },
+     { id: "endcord.image-link", name: "ImageLink", icon: "LinkIcon", tags: ["Chat", "Media"] },
+     { id: "endcord.implicit-relationships", name: "ImplicitRelationships", icon: "FriendsIcon", tags: ["Friends"] },
+     { id: "endcord.in-role", name: "InRole", icon: "UserIcon", tags: ["Servers", "Utility"] },
+@@ -250,6 +253,7 @@ export const manifest: PluginInfo[] = [
+     { id: "endcord.quick-delete", name: "QuickDelete", icon: "TrashIcon", tags: ["Chat"], hasSettings: true },
+     { id: "endcord.quick-mention", name: "QuickMention", icon: "AtIcon", tags: ["Chat"] },
+     { id: "endcord.quick-theme-switcher", name: "QuickThemeSwitcher", icon: "PaintPaletteIcon", tags: ["Appearance"], hasSettings: true },
++    { id: "vyrcord.quote-message", name: "QuoteMessage", icon: "ReplyIcon", tags: ["Chat", "Utility"] },
+     { id: "endcord.quoter", name: "Quoter", icon: "ChatIcon", tags: ["Chat"], hasSettings: true },
+     { id: "endcord.quotes", name: "Quotes", icon: "ChatIcon", tags: ["Fun"] },
+     { id: "endcord.random-facts", name: "RandomFacts", icon: "BookCheckIcon", tags: ["Fun"] },
+@@ -435,9 +439,11 @@ export const loaders: Record<string, () => { default: EndcordPlugin; }> = {
+     "endcord.color-text": () => require("./colorText"),
+     "endcord.console-janitor": () => require("./consoleJanitor"),
+     "endcord.content-warning": () => require("./contentWarning"),
++    "vyrcord.copy-channel-mention": () => require("./copyChannelMention"),
+     "endcord.copy-emoji-markdown": () => require("./copyEmojiMarkdown"),
+     "endcord.copy-file-contents": () => require("./copyFileContents"),
+     "endcord.copy-media-link": () => require("./copyMediaLink"),
++    "vyrcord.copy-message-timestamp": () => require("./copyMessageTimestamp"),
+     "endcord.copy-profile-colors": () => require("./copyProfileColors"),
+     "endcord.copy-status-urls": () => require("./copyStatusUrls"),
+     "endcord.copy-sticker-links": () => require("./copyStickerLinks"),
+@@ -532,6 +538,7 @@ export const loaders: Record<string, () => { default: EndcordPlugin; }> = {
+     "endcord.id-translater": () => require("./idTranslater"),
+     "endcord.idle-auto-restart": () => require("./idleAutoRestart"),
+     "endcord.ignore-calls": () => require("./ignoreCalls"),
++    "vyrcord.image-filename": () => require("./imageFilename"),
+     "endcord.image-link": () => require("./imageLink"),
+     "endcord.implicit-relationships": () => require("./implicitRelationships"),
+     "endcord.in-role": () => require("./inRole"),
+@@ -610,6 +617,7 @@ export const loaders: Record<string, () => { default: EndcordPlugin; }> = {
+     "endcord.quick-delete": () => require("./quickDelete"),
+     "endcord.quick-mention": () => require("./quickMention"),
+     "endcord.quick-theme-switcher": () => require("./quickThemeSwitcher"),
++    "vyrcord.quote-message": () => require("./quoteMessage"),
+     "endcord.quoter": () => require("./quoter"),
+     "endcord.quotes": () => require("./quotes"),
+     "endcord.random-facts": () => require("./randomFacts"),
+diff --git a/bundle/src/plugins/quoteMessage/index.ts b/bundle/src/plugins/quoteMessage/index.ts
+new file mode 100644
+index 0000000..946cbf5
+--- /dev/null
++++ b/bundle/src/plugins/quoteMessage/index.ts
+@@ -0,0 +1,24 @@
++import { t, tx } from "@core/i18n";
++
++import { definePlugin } from "../api";
++import { addMessageAction, copy, displayName, messageLink } from "../hooks";
++
++export default definePlugin({
++    id: "vyrcord.quote-message",
++    name: "QuoteMessage",
++    description: tx("Copy the message as a quote with its author and link"),
++    icon: "ReplyIcon",
++    tags: ["Chat", "Utility"],
++    start({ cleanup }) {
++        cleanup(addMessageAction({
++            key: "vyrcord-quote-message",
++            label: () => t("Copy Message as Quote"),
++            icon: "ReplyIcon",
++            visible: message => !!message.id && !!message.channel_id && typeof message.content === "string" && message.content.trim().length > 0,
++            onPress: message => {
++                const quoted = message.content.split("\n").map((line: string) => `> ${line}`).join("\n");
++                copy(`${quoted}\n— ${displayName(message.author).replace(/[\r\n]/g, " ")}\n${messageLink(message.channel_id, message.id)}`);
++            },
++        }));
++    },
++});
