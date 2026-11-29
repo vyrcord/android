@@ -86,9 +86,9 @@ jobs:
             cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/vyrcord-apk/$apk"
           else
             echo "::warning::The Android keystore is incomplete. Building a test APK."
-            bash gradlew --no-daemon :app:assembleDebug
+            bash gradlew --no-daemon :app:assembleRelease
             apk="Vyrcord-Android-$VYRCORD_VERSION-TEST.apk"
-            cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/vyrcord-apk/$apk"
+            cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/vyrcord-apk/$apk"
           fi
           cd "$RUNNER_TEMP/vyrcord-apk"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify "$apk"
@@ -98,7 +98,7 @@ jobs:
           for package in "$apk" "$RUNNER_TEMP/check-loader.apk"; do
             unzip -p "$package" 'classes*.dex' > "$RUNNER_TEMP/check-native.dex"
             if grep -aqiE 'Landroid/webkit/WebView;|Lcom/reactnativecommunity/webview/' "$RUNNER_TEMP/check-native.dex"; then
-              echo "::error::The Vyrcord APK contains a WebView class reference"
+              echo "::error::$(basename "$package") contains a WebView class reference"
               exit 1
             fi
           done
